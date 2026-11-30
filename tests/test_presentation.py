@@ -1,16 +1,18 @@
 """Window budgets, translation completeness and animated-control lifecycle."""
 
+import json
 from pathlib import Path
 from string import Formatter
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from board import BoardView, infer_move, LEGAL_STEP, LEGAL_CAPTURE, ACCENT
 from i18n import MESSAGES, translate
-from layout import fit_layout, BOARD_ASPECT, BOARD_PADDING, PAGE_PADDING, MOBILE_CHROME
+from layout import (fit_layout, BOARD_ASPECT, BOARD_PADDING, PAGE_PADDING, MOBILE_CHROME, MOBILE_ANALYSIS,
+                    ANALYSIS_LABEL_WIDTH, ANALYSIS_RAIL_GAP)
 from logic import BugaGame, BULL, BOY, Move
 from test_game import FakePage
 
@@ -48,15 +50,17 @@ class LayoutTests(unittest.TestCase):
     def test_viewport_matrix_keeps_board_inside_both_axes(self):
         for width in (320, 360, 390, 430, 540, 568, 720, 768, 853, 859, 860, 932, 1280, 1920):
             for height in (320, 390, 500, 559, 560, 640, 844, 1024, 1280):
-                with self.subTest(size=(width, height)):
-                    layout = fit_layout(width, height)
-                    self.assertGreater(layout.board_width, 0)
-                    self.assertLessEqual(layout.content_width + 2 * PAGE_PADDING, width + 0.01)
-                    self.assertLessEqual(layout.board_width + 2 * BOARD_PADDING, layout.content_width)
-                    required = layout.board_width * BOARD_ASPECT + 2 * BOARD_PADDING
-                    if layout.compact and not layout.landscape:
-                        required += MOBILE_CHROME
-                    self.assertLessEqual(required, layout.main_height + 0.01)
+                for analysis_slot, hint_row in ((False, False), (True, False), (True, True)):
+                    with self.subTest(size=(width, height), analysis_slot=analysis_slot, hint_row=hint_row):
+                        layout = fit_layout(width, height, analysis_slot=analysis_slot, hint_row=hint_row)
+                        self.assertGreater(layout.board_width, 0)
+                        self.assertLessEqual(layout.content_width + 2 * PAGE_PADDING, width + 0.01)
+                        rail = ANALYSIS_LABEL_WIDTH + ANALYSIS_RAIL_GAP if analysis_slot else 0
+                        self.assertLessEqual(layout.board_width + 2 * BOARD_PADDING + rail, layout.content_width)
+                        required = layout.board_width * BOARD_ASPECT + 2 * BOARD_PADDING
+                        if layout.compact and not layout.landscape:
+                            required += MOBILE_CHROME + (MOBILE_ANALYSIS + 4 if hint_row else 0)
+                        self.assertLessEqual(required, layout.main_height + 0.01)
 
 
 class TranslationTests(unittest.TestCase):
@@ -78,17 +82,28 @@ class TranslationTests(unittest.TestCase):
 
     def test_service_error_is_localised_by_receiving_session(self):
         from online import RoomService, RoomError
-        from auth import AuthStore, AuthError
+        from auth import Identity, AuthError
         with self.assertRaises(RoomError) as error:
-            RoomService().read("missing", AuthStore.guest())
+            RoomService().read("missing", Identity.as_guest())
         self.assertEqual(error.exception.key, "error_room_missing")
         self.assertIn("room", translate("en", error.exception.key))
         with self.assertRaises(AuthError) as error:
-            AuthStore._name("a")
-        self.assertIn("Username", translate("en", error.exception.key))
+            Identity.as_guest("a" * 25)
+        self.assertIn("Guest", translate("en", error.exception.key))
 
 
 class BoardTests(unittest.TestCase):
+    def test_placement_hint_marks_destination_separately_from_last_move(self):
+        game = BugaGame()
+        self.assertTrue(game.make_move(7, 3))
+        board = BoardView()
+        board.update(game, hint=Move("PLACE", None, 7))
+        self.assertEqual(len(board.hint_trace.shapes), 1)
+        self.assertEqual(len(board.move_trace.shapes), 3)
+        board.update(game)
+        self.assertFalse(board.hint_trace.shapes)
+        self.assertEqual(len(board.move_trace.shapes), 3)
+
     def test_only_latest_move_is_marked_and_undo_restores_the_previous_mark(self):
         from topology import NODE_COORDS
         game = BugaGame()
@@ -206,11 +221,41 @@ class LocalizedAppTests(unittest.IsolatedAsyncioTestCase):
         await app.resize(SimpleNamespace(width=390, height=844))
         self.assertIsNone(page.scroll)
         self.assertIsNone(app.view.body.scroll)
-        self.assertEqual(app.view.body.controls, [app.view.mobile_header, app.view.mobile_status,
-                         app.view.mobile_board_holder, app.view.mobile_actions])
+        self.assertEqual([control for control in app.view.body.controls if control.visible],
+                         [app.view.mobile_header, app.view.mobile_status,
+                          app.view.mobile_board_holder, app.view.mobile_actions])
         self.assertNotIn(app.view.settings_card, app.view.body.controls)
-        self.assertIs(app.view.mobile_board_holder.content, app.view.board_card)
+        self.assertIs(app.view.mobile_board_holder.content, app.view.board_group)
+        self.assertIn(app.view.board_card, app.view.board_group.controls)
         self.assertLessEqual(app.root.height + PAGE_PADDING * 2, 844)
+
+        scale = app.view.analysis_scale
+        self.assertFalse(app.analysis_switch.value)
+        self.assertFalse(scale.control.visible)
+        self.assertIn(app.view.mobile_analysis_toggle, app.view.mobile_header.controls)
+        self.assertTrue(app.view.mobile_analysis_toggle.visible)
+        self.assertEqual(app.view.mobile_analysis_toggle.content, "Оценка")
+        height = app.view.board.control.height
+        await app.view.mobile_analysis_toggle.on_click(None)
+        self.assertTrue(app.analysis_switch.value)
+        self.assertTrue(scale.control.visible)
+        self.assertEqual(scale.track.width, 14)
+        self.assertEqual(scale.control.height, height)
+        self.assertAlmostEqual(scale.marker.top + scale.marker.height / 2, height - scale.fill.height)
+        self.assertRegex(scale.value.value, r"^[+-]?\d+\.\d$")
+        app.mode_picker.value = "easy"
+        await app.start_game()
+        self.assertTrue(app.view.mobile_hint_button.visible)
+        height = app.view.board.control.height
+        app.analysis_switch.value = False
+        await app.change_analysis(None)
+        self.assertFalse(scale.control.visible)
+        self.assertTrue(app.view.mobile_hint_button.visible)
+        self.assertEqual(app.view.board.control.height, height)
+        await app.resize(SimpleNamespace(width=1280, height=844))
+        self.assertIn(app.view.analysis_toggle, app.view.header_actions.controls)
+        await app.view.analysis_toggle.on_click(None)
+        self.assertTrue(scale.control.visible)
         await app.close()
 
     async def test_secondary_panels_use_a_sheet_on_phone_and_do_not_reset_game(self):
@@ -290,13 +335,79 @@ class LocalizedAppTests(unittest.IsolatedAsyncioTestCase):
         for thinking, animations, value in ((False, True, 1), (True, True, None),
                                             (True, False, 1), (False, False, 1)):
             app.thinking = thinking
-            app.animation_switch.value = animations
+            app.reduce_motion_switch.value = not animations
             app.render()
             self.assertEqual(view.mobile_progress.visible, thinking)
             self.assertEqual(view.mobile_progress.value, value)
             self.assertEqual((view.board.control.height, view.mobile_status.height),
                              (board_height, status_height))
         await app.close()
+
+    async def test_quick_controls_share_settings_and_persist_across_sessions(self):
+        import flet as ft
+        from types import SimpleNamespace
+        from app import GameApp, PREFERENCES_KEY
+        from sounds import ASSETS_DIR, SOUND_FILES
+
+        saved = {PREFERENCES_KEY: json.dumps({"sound_end": "impactBell_heavy_003.ogg"})}
+
+        async def read(key):
+            return saved.get(key)
+
+        async def write(key, value):
+            saved[key] = value
+            return True
+
+        storage = SimpleNamespace(get=read, set=write)
+        app = GameApp(FakePage())
+        await app.mount()
+        app.preferences = storage
+        features = SimpleNamespace(disable_animations=True, reduce_motion=False)
+        with patch("app.ft.SemanticsService") as semantics:
+            semantics.return_value.get_accessibility_features = AsyncMock(return_value=features)
+            await app.restore_settings()
+            self.assertTrue(app.reduce_motion_switch.value)
+
+        view = app.view
+        self.assertEqual({file.name for file in (ASSETS_DIR / "sounds").glob("*.ogg")}, set(SOUND_FILES.values()))
+        self.assertIn(view.sounds.enabled, view.preferences.content.controls)
+        self.assertNotIn("sound_end", json.loads(saved[PREFERENCES_KEY]))
+        await app.resize(SimpleNamespace(width=320, height=568))
+        self.assertFalse(view.mobile_language.visible)
+        self.assertIs(view.preferences.content.controls[0], app.language_picker)
+        self.assertIn(view.mobile_mute, view.mobile_actions.controls)
+        await app.resize(SimpleNamespace(width=390, height=844))
+        self.assertTrue(view.mobile_language.visible)
+        self.assertTrue(view.settings_info.visible)
+        await view.mobile_mute.on_click(None)
+        self.assertFalse(view.sounds.enabled.value)
+        self.assertEqual(view.mute_button.icon, ft.Icons.VOLUME_OFF)
+        self.assertEqual(view.mobile_mute.tooltip, app.t("unmute_sound"))
+
+        english = next(item for item in view.mobile_language.items if item.data == "en")
+        await english.on_click(SimpleNamespace(control=english))
+        self.assertEqual(view.language_label.value, "English")
+        self.assertEqual(app.language_picker.value, "en")
+        app.reduce_motion_switch.value = False
+        await app.change_motion(None)
+        app.analysis_switch.value = False
+        await app.change_analysis(None)
+        self.assertEqual(json.loads(saved[PREFERENCES_KEY]), {
+            "language": "en", "sound_enabled": False, "reduce_motion": False, "analysis_enabled": False,
+        })
+
+        reloaded = GameApp(FakePage())
+        await reloaded.mount()
+        reloaded.preferences = storage
+        with patch("app.ft.SemanticsService") as semantics:
+            await reloaded.restore_settings()
+            semantics.assert_not_called()
+        self.assertEqual(reloaded.language, "en")
+        self.assertFalse(reloaded.reduce_motion_switch.value)
+        self.assertFalse(reloaded.analysis_switch.value)
+        self.assertFalse(reloaded.view.sounds.enabled.value)
+        await app.close()
+        await reloaded.close()
 
     async def test_resize_uses_latest_event_dimensions(self):
         from types import SimpleNamespace
@@ -305,7 +416,7 @@ class LocalizedAppTests(unittest.IsolatedAsyncioTestCase):
         app = GameApp(page)
         await app.mount()
         await app.resize(SimpleNamespace(width=1536, height=800))
-        expected = fit_layout(1536, 800)
+        expected = fit_layout(1536, 800, analysis_slot=True)
         self.assertEqual(app.view.board.control.width, expected.board_width)
         self.assertEqual(app.root.width, expected.content_width)
         await app.close()
@@ -334,7 +445,7 @@ class LocalizedAppTests(unittest.IsolatedAsyncioTestCase):
             for width, height in ((390, 694), (844, 390), (390, 694)):
                 await canvas.on_resize(SimpleNamespace(width=width - 2 * PAGE_PADDING,
                                                        height=height - 2 * PAGE_PADDING))
-                expected = fit_layout(width, height)
+                expected = fit_layout(width, height, analysis_slot=True)
                 self.assertEqual(app.view.layout, expected)
                 self.assertEqual(app.view.board.control.width, expected.board_width)
                 await app.resize(SimpleNamespace(width=128, height=220))
@@ -412,6 +523,10 @@ class WireUpdateTests(unittest.IsolatedAsyncioTestCase):
     async def test_repeated_room_panels_keep_buttons_registered_after_dismissal(self):
         from types import SimpleNamespace
         from app import GameApp
+        from online import RoomService
+        rooms_patch = patch("app.ROOMS", RoomService())
+        rooms_patch.start()
+        self.addCleanup(rooms_patch.stop)
         session, _ = self.capture_session()
         page = session.page
         page.width, page.height, page.web = 1100, 800, True
@@ -451,21 +566,28 @@ class WireUpdateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_poll_updates_mobile_board_and_turn_together_without_dialogs(self):
         import asyncio
-        from app import GameApp, ROOMS
-        from auth import AuthStore
+        from app import GameApp
+        from online import RoomService
+        from auth import Identity
+        rooms = RoomService()
+        rooms_patch = patch("app.ROOMS", rooms)
+        rooms_patch.start()
+        self.addCleanup(rooms_patch.stop)
         session, connection = self.capture_session()
         page = session.page
         page.width, page.height, page.web = 390, 844, True
         app = GameApp(page)
         await app.mount()
-        host = AuthStore.guest()
-        room = ROOMS.create(host)
-        app.enter_room(ROOMS.join(room.code, app.identity))
+        # The capture connection has no media client to acknowledge audio loading.
+        app.view.sounds.enabled.value = False
+        host = Identity.as_guest()
+        room = rooms.create(host)
+        app.enter_room(rooms.join(room.code, app.identity))
         try:
             position = app.view.board.pieces[7].top
             connection.messages.clear()
             connection.payloads.clear()
-            ROOMS.play(room.code, host, Move("MOVE", 7, 3), app.room.revision)
+            rooms.play(room.code, host, Move("MOVE", 7, 3), app.room.revision)
 
             async def wait_for_update():
                 while app.game.board[3] != BULL:
@@ -476,30 +598,43 @@ class WireUpdateTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(app.view.board.pieces[3].top, position)
             self.assertEqual(len(connection.messages), 1)
             self.assertEqual(connection.messages[0].body.id, page._i)
-            patch = connection.payloads[0]
-            self.assertIn(app.view.mobile_turn.value.encode(), patch)
-            self.assertIn(app.view.board.pieces[3].tooltip.encode(), patch)
+            payload = connection.payloads[0]
+            self.assertIn(app.view.mobile_turn.value.encode(), payload)
+            self.assertIn(app.view.board.pieces[3].tooltip.encode(), payload)
         finally:
             await app.close()
 
-    async def test_selection_sends_small_property_patches_and_keeps_registered_controls(self):
+    async def test_switching_bulls_sends_one_small_patch_with_current_hints(self):
         from app import GameApp
         session, connection = self.capture_session()
         page = session.page
         page.width, page.height, page.web = 1536, 800, True
         app = GameApp(page)
+        app.game.board[27] = BOY
+        app.game.board[25] = BULL
+        app.game.board[17] = BOY
+        app.game.board[21] = app.game.board[22] = 0
         app.view.render(flush=False)
         page.add(app.root)
         registered = set(session.index)
-        for selected in (7, None, 27, None):
+        for selected, steps, captures in (
+            (7, {2, 3, 4, 6, 8}, {15, 19}),
+            (25, {20, 21, 26}, set()),
+            (None, set(), set()),
+            (7, {2, 3, 4, 6, 8}, {15, 19}),
+            (None, set(), set()),
+        ):
             connection.messages.clear()
             connection.payloads.clear()
             app.selected = selected
             app.view.update_selection()
             self.assertEqual(set(session.index), registered)
-            self.assertGreater(len(connection.messages), 0)
+            self.assertEqual(len(connection.messages), 1)
             self.assertLess(sum(map(len, connection.payloads)), 12_000)
-            self.assertNotIn(page._i, {message.body.id for message in connection.messages})
+            self.assertEqual(connection.messages[0].body.id, page._i)
+            marks = app.view.board._node_marks
+            self.assertEqual({n for n, mark in marks.items() if mark.value == "•"}, steps)
+            self.assertEqual({n for n, mark in marks.items() if mark.value == "×"}, captures)
 
     async def test_language_changes_preserve_game_choices_and_board_ancestry(self):
         from app import GameApp

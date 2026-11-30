@@ -7,6 +7,24 @@ from logic import BULL, BOY, EMPTY, BULLS_WIN, BOYS_WIN, INITIAL_BOYS
 from topology import BOARD_NEIGHBORS, CAPTURE_PATHS
 
 WIN_SCORE = 100_000
+BOT_LEVELS = ("easy", "smart", "expert")
+
+
+def evaluate_position(game):
+    """Estimate a position from the bulls' side using the search evaluation."""
+    remaining = sum(p == BOY for p in game.board.values()) + game.unused_boys
+    score = (INITIAL_BOYS - remaining) * 140
+    for node, piece in game.board.items():
+        if piece != BULL:
+            continue
+        mobility = len(game.destinations(node))
+        captures = sum(game.board[mid] == BOY and game.board[end] == EMPTY
+                       for mid, end in CAPTURE_PATHS[node])
+        score += mobility * 9 + captures * 45
+        score -= 180 if mobility == 0 else 60 if mobility == 1 else 0
+    cohesion = sum(game.board[n] == BOY for node, p in game.board.items()
+                   if p == BOY for n in BOARD_NEIGHBORS[node])
+    return score - cohesion * 2
 
 
 class SearchTimeout(Exception):
@@ -119,20 +137,7 @@ class SmartBot(EasyBot):
         return best
 
     def _evaluate(self):
-        game = self.search_game
-        remaining = sum(p == BOY for p in game.board.values()) + game.unused_boys
-        score = (INITIAL_BOYS - remaining) * 140
-        for node, piece in game.board.items():
-            if piece != BULL:
-                continue
-            mobility = len(game.destinations(node))
-            captures = sum(game.board[mid] == BOY and game.board[end] == EMPTY
-                           for mid, end in CAPTURE_PATHS[node])
-            score += mobility * 9 + captures * 45
-            score -= 180 if mobility == 0 else 60 if mobility == 1 else 0
-        cohesion = sum(game.board[n] == BOY for node, p in game.board.items()
-                       if p == BOY for n in BOARD_NEIGHBORS[node])
-        score -= cohesion * 2
+        score = evaluate_position(self.search_game)
         return score if self.bot_side == BULL else -score
 
     def _order_moves(self, moves, preferred=None):

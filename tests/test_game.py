@@ -4,15 +4,14 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import inspect
 from pathlib import Path
-import sqlite3
 import sys
-import tempfile
 import time
 import unittest
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from auth import AuthStore, AuthError
+from auth import Identity, AuthError
 from bot import SmartBot, EasyBot
 from logic import (BugaGame, Move, BULL, BOY, EMPTY, BULLS_WIN, BOYS_WIN,
                    DRAW_NO_CAPTURE, DRAW_REPETITION)
@@ -83,9 +82,12 @@ class RulesTests(unittest.TestCase):
         self.game.position_history = [self.game.position_key()] * 3
         self.assertEqual(self.game.check_winner(), DRAW_REPETITION)
         self.game.position_history = [self.game.position_key()]
-        self.game.moves_without_capture = 60
+        self.game.moves_without_capture = 79
+        self.assertIsNone(self.game.check_winner())
+        self.assertTrue(self.game.make_move(7, 3))
+        self.assertEqual(self.game.moves_without_capture, 80)
         self.assertEqual(self.game.check_winner(), DRAW_NO_CAPTURE)
-        self.assertFalse(self.game.make_move(7, 3))
+        self.assertFalse(self.game.place_boy(7))
 
     def test_wins(self):
         self.game.unused_boys = 0
@@ -154,8 +156,8 @@ class BotTests(unittest.TestCase):
 class OnlineTests(unittest.TestCase):
     def setUp(self):
         self.service = RoomService()
-        self.host = AuthStore.guest("Игрок")
-        self.guest = AuthStore.guest("Игрок")  # equal names grant no privileges
+        self.host = Identity.as_guest("Игрок")
+        self.guest = Identity.as_guest("Игрок")  # equal names grant no privileges
         self.view = self.service.create(self.host)
 
     def test_waiting_room_and_membership(self):
@@ -184,18 +186,18 @@ class OnlineTests(unittest.TestCase):
     def test_only_one_joiner_can_claim_last_seat(self):
         def join(index):
             try:
-                return self.service.join(self.view.code, AuthStore.guest(f"Гость{index}"))
+                return self.service.join(self.view.code, Identity.as_guest(f"Гость{index}"))
             except RoomError:
                 return None
         with ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(join, range(6)))
         self.assertEqual(sum(result is not None for result in results), 1)
 
-    def test_leaving_closes_room(self):
+    def test_leaving_records_resignation_for_opponent(self):
         self.service.join(self.view.code, self.guest)
         self.service.leave(self.view.code, self.host)
-        with self.assertRaises(RoomError):
-            self.service.read(self.view.code, self.guest)
+        outcome = self.service.read(self.view.code, self.guest).outcome
+        self.assertEqual((outcome.reason, outcome.winner), ("resigned", BOY))
 
     def test_one_room_per_session(self):
         with self.assertRaises(RoomError):
@@ -209,7 +211,7 @@ class OnlineTests(unittest.TestCase):
         joined = self.service.join("  " + self.view.code.lower() + "  ", self.guest)
         self.assertTrue(joined.ready)
         with self.assertRaises(RoomError) as error:
-            self.service.join(self.view.code, AuthStore.guest())
+            self.service.join(self.view.code, Identity.as_guest())
         self.assertEqual(error.exception.key, "error_room_full")
 
     def test_expired_room_and_server_capacity(self):
@@ -235,41 +237,18 @@ class OnlineTests(unittest.TestCase):
 
 
 class AuthTests(unittest.TestCase):
-    def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.store = AuthStore(Path(self.directory.name) / "accounts.sqlite3")
+    def test_google_profile_is_stable_across_logins_and_name_changes(self):
+        first = Identity.from_google({"sub": "abc", "name": "Alex"})
+        again = Identity.from_google({"sub": "abc", "name": "Sasha"})
+        other = Identity.from_google({"sub": "def", "name": "Alex"})
+        self.assertEqual(first.player_id, again.player_id)
+        self.assertNotEqual(first.session_id, again.session_id)
+        self.assertNotEqual(first.player_id, other.player_id)
+        self.assertIsNone(Identity.as_guest("Alex").player_id)
 
-    def test_registration_login_casefold_and_salted_hash(self):
-        password = "correct horse battery"
-        user = self.store.register("Игрок", password)
-        self.store.register("Другой", password)
-        logged = self.store.login("игрок", password)
-        self.assertFalse(user.guest)
-        self.assertEqual(logged.name, "Игрок")
-        self.assertNotEqual(user.session_id, logged.session_id)
-        connection = sqlite3.connect(self.store.path)
-        try:
-            rows = connection.execute("SELECT salt, password_hash FROM users").fetchall()
-        finally:
-            connection.close()
-        self.assertNotEqual(rows[0], rows[1])
-        self.assertNotIn(password.encode(), self.store.path.read_bytes())
+    def test_google_identity_requires_subject(self):
         with self.assertRaises(AuthError):
-            self.store.register("ИГРОК", password)
-        with self.assertRaises(AuthError):
-            self.store.login("Игрок", "incorrect")
-
-    def test_validation_and_throttling(self):
-        with self.assertRaises(AuthError):
-            self.store.register("ab", "password123")
-        with self.assertRaises(AuthError):
-            self.store.register("valid", "short")
-        for _ in range(5):
-            with self.assertRaises(AuthError):
-                self.store.login("unknown", "password123")
-        with self.assertRaisesRegex(AuthError, "Слишком много"):
-            self.store.login("unknown", "password123")
+            Identity.from_google({"email": "foo@example.com"})
 
 
 class FakePage:
@@ -312,6 +291,216 @@ class FakePage:
 
 
 class AppTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_hint_never_plays_a_move_and_stale_search_is_discarded(self):
+        from unittest.mock import patch
+        from app import GameApp
+
+        page = FakePage()
+        app = GameApp(page)
+        await app.mount()
+        self.addAsyncCleanup(app.close)
+        await app.request_hint()
+        self.assertFalse(page.tasks)
+        app.mode_picker.value = "easy"
+        await app.start_game()
+
+        suggested = Move("MOVE", 7, 17)
+        with patch("app.asyncio.to_thread", return_value=suggested):
+            await app.request_hint()
+            await asyncio.wait_for(page.tasks[-1], 2)
+        self.assertEqual(app.hint_move, suggested)
+        self.assertEqual(len(app.view.board.hint_trace.shapes), 4)
+        self.assertFalse(app.game.history)
+        await app.request_hint()
+        self.assertIsNone(app.hint_move)
+        self.assertFalse(app.view.board.hint_trace.shapes)
+
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def calculate(get_move):
+            started.set()
+            await finish.wait()
+            return suggested
+
+        with patch("app.asyncio.to_thread", calculate):
+            await app.request_hint()
+            pending = page.tasks[-1]
+            await asyncio.wait_for(started.wait(), 2)
+            self.assertTrue(app.apply_local_move(Move("MOVE", 7, 3)))
+            finish.set()
+            await asyncio.wait_for(pending, 2)
+        self.assertIsNone(app.hint_move)
+        self.assertFalse(app.hint_pending)
+        self.assertEqual(app.game.board[3], BULL)
+
+    async def test_ai_watch_alternates_levels_and_discards_a_paused_search(self):
+        from unittest.mock import patch
+        from app import GameApp
+
+        page = FakePage()
+        app = GameApp(page)
+        await app.mount()
+        self.addAsyncCleanup(app.close)
+        app.mode_picker.value = "spectate"
+        await app.view.change_game_setup()
+        self.assertFalse(app.side_picker.visible)
+        self.assertTrue(app.view.watch_options.visible)
+        app.view.watch_pickers[BULL].value = "easy"
+        app.view.watch_pickers[BOY].value = "expert"
+        expert_started, finish_expert = asyncio.Event(), asyncio.Event()
+        turns = []
+
+        async def calculate(get_move):
+            bot = get_move.__self__
+            turns.append((bot.bot_side, getattr(bot, "depth", None)))
+            if bot.bot_side == BOY:
+                expert_started.set()
+                await finish_expert.wait()
+                return Move("PLACE", None, 7)
+            return Move("MOVE", 7, 3)
+
+        with patch("app.WATCH_MOVE_DELAY", 0), patch("app.asyncio.to_thread", calculate):
+            await app.start_game()
+            await asyncio.wait_for(expert_started.wait(), 2)
+            self.assertEqual(turns, [(BULL, None), (BOY, 8)])
+            self.assertEqual(len(app.game.history), 1)
+
+            pending = page.tasks[-1]
+            await app.toggle_watching()
+            finish_expert.set()
+            await asyncio.wait_for(pending, 2)
+            await app.on_node(7)
+            self.assertEqual(len(app.game.history), 1)
+            self.assertTrue(app.watch_paused)
+            self.assertFalse(app.thinking)
+
+            await app.toggle_watching()
+            await asyncio.wait_for(page.tasks[-1], 2)
+            self.assertEqual(turns[:3], [(BULL, None), (BOY, 8), (BOY, 8)])
+            self.assertEqual(len(app.game.history), 2)
+            await app.disconnect()
+            self.assertTrue(app.watch_paused)
+
+    async def test_ai_watch_stops_at_game_over(self):
+        from unittest.mock import patch
+        from app import GameApp
+
+        page = FakePage()
+        app = GameApp(page)
+        await app.mount()
+        self.addAsyncCleanup(app.close)
+        app.mode_picker.value = "spectate"
+        app.view.watch_pickers[BULL].value = "easy"
+        position = BugaGame()
+        position.unused_boys = 1
+        with patch("app.BugaGame", return_value=position), patch("app.WATCH_MOVE_DELAY", 0):
+            await app.start_game()
+            await asyncio.wait_for(page.tasks[-1], 2)
+        self.assertEqual(app.game.check_winner(), BULLS_WIN)
+        self.assertFalse(app.thinking)
+        self.assertFalse(app.view.watch_toggle.visible)
+        self.assertEqual(len(page.tasks), 1)
+
+    async def test_drag_uses_legal_move_path_and_discards_an_old_gesture(self):
+        from types import SimpleNamespace
+        from app import GameApp
+
+        app = GameApp(FakePage())
+        await app.mount()
+        self.addAsyncCleanup(app.close)
+        board = app.view.board
+        source = board.pieces[7].content
+        self.assertEqual(source.max_simultaneous_drags, 1)
+
+        async def start_drag():
+            await source.on_drag_start(SimpleNamespace(control=source))
+
+        async def drop(node):
+            target = board.nodes[node].content
+            await target.on_accept(SimpleNamespace(control=target, src=source))
+
+        await app.on_node(27)
+        self.assertEqual(board._node_marks[31].value, "•")
+        await start_drag()
+        self.assertEqual(app.selected, 7)
+        self.assertEqual(board._node_marks[31].value, "·")
+        self.assertEqual(board._node_marks[3].value, "•")
+        self.assertEqual(board._node_marks[17].value, "×")
+        await drop(1)
+        self.assertFalse(app.game.history)
+
+        await start_drag()
+        app.mode_picker.value = "local"
+        await app.start_game()
+        await drop(17)
+        self.assertFalse(app.game.history)
+
+        source = board.pieces[7].content
+        await start_drag()
+        await drop(17)
+        self.assertEqual(app.game.board[17], BULL)
+        self.assertEqual(app.game.board[12], EMPTY)
+        self.assertIsNone(app.selected)
+        self.assertEqual(board._node_marks[3].value, "·")
+        self.assertEqual(board.pieces[11].content.max_simultaneous_drags, 0)
+        await app.on_drag_move(11, 10)
+        self.assertEqual(len(app.game.history), 1)
+        await app.on_node(7)
+        self.assertEqual(app.game.board[7], BOY)
+
+    async def test_game_sounds_follow_start_player_bot_and_finishing_capture(self):
+        from app import GameApp
+        app = GameApp(FakePage())
+        sounds = app.view.sounds
+        sounds.play = Mock()
+        await app.mount()
+        app.mode_picker.value = "local"
+        await app.start_game()
+        await app.on_node(7)
+        self.assertEqual(sounds.play.call_args_list, [call("sound_start")])
+        await app.on_node(3)
+
+        with patch.object(EasyBot, "get_move", return_value=Move("PLACE", None, 1)):
+            await app.bot_move(app.generation, app.game.clone(), "easy")
+        self.assertEqual(sounds.play.call_args_list,
+                         [call("sound_start"), call("sound_move_bulls"), call("sound_move_boys")])
+
+        await app.start_game()
+        sounds.play.reset_mock()
+        app.game.unused_boys = 1  # A single capture now wins for the bulls.
+        await app.on_node(7)
+        await app.on_node(17)
+        await app.undo()
+        self.assertEqual(sounds.play.call_args_list, [call("sound_capture"), call("sound_end")])
+
+    async def test_online_sounds_only_follow_new_match_events(self):
+        from app import GameApp
+        rooms = RoomService()
+        host, guest = GameApp(FakePage()), GameApp(FakePage())
+        for app in (host, guest):
+            app.view.sounds.play = Mock()
+            await app.mount()
+        waiting = rooms.create(host.identity)
+        host.apply_room(waiting)
+        host.view.sounds.play.assert_not_called()
+        guest.apply_room(rooms.join(waiting.code, guest.identity))
+        guest.view.sounds.play.assert_called_once_with("sound_start")
+        host.apply_room(rooms.read(waiting.code, host.identity))
+        with patch("app.ROOMS", rooms):
+            await host.on_node(7)
+            await host.on_node(17)
+            guest.apply_room(rooms.read(waiting.code, guest.identity))
+            await guest.on_node(7)
+            host.apply_room(rooms.read(waiting.code, host.identity))
+            await host.room_action()
+        finished = rooms.read(waiting.code, guest.identity)
+        guest.apply_room(finished)
+        guest.apply_room(finished)
+        expected = [call("sound_start"), call("sound_capture"), call("sound_move_boys"),
+                    call("sound_end")]
+        self.assertEqual(host.view.sounds.play.call_args_list, expected)
+        self.assertEqual(guest.view.sounds.play.call_args_list, expected)
+
     async def test_both_layouts_dialogs_and_real_async_node_handler(self):
         from app import GameApp
         from board import BoardView
@@ -322,7 +511,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             page.width = width
             app.render()
         await app.show_rules()
-        await app.show_account()
+        await app.show_guest_name()
         board = BoardView(on_node=app.on_node)
         board.update(app.game)
         handler = board.pieces[7].on_click

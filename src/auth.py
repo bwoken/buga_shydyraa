@@ -1,110 +1,36 @@
-"""SQLite accounts and opaque, server-owned session identities."""
+"""Server-owned identities and guest names."""
 
 from dataclasses import dataclass, field
-from contextlib import contextmanager
-from hashlib import pbkdf2_hmac
-import hmac
-import re
 import secrets
-import sqlite3
-import threading
-import time
-from pathlib import Path
+
 from i18n import LocalizedError
-
-PASSWORD_ITERATIONS = 600_000
-NAME_PATTERN = re.compile(r"[\w-]{3,24}\Z", re.UNICODE)
-
-
-@dataclass(frozen=True)
-class Identity:
-    name: str
-    guest: bool = True
-    session_id: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
 
 
 class AuthError(LocalizedError):
     pass
 
 
-class AuthStore:
-    def __init__(self, path: str | Path):
-        self.path = Path(path)
-        self._lock = threading.Lock()
-        self._attempts: dict[str, list[float]] = {}
+@dataclass(frozen=True)
+class Identity:
+    name: str
+    player_id: str | None = None
+    session_id: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
 
-    @staticmethod
-    def _name(name):
-        name = name.strip()
-        if not NAME_PATTERN.fullmatch(name):
-            raise AuthError("error_name")
-        return name
+    @property
+    def guest(self):
+        return self.player_id is None
 
-    @staticmethod
-    def guest(name=""):
+    @classmethod
+    def as_guest(cls, name=""):
         name = name.strip() or f"Гость-{secrets.randbelow(9000) + 1000}"
-        if len(name) > 24 or any(not c.isprintable() for c in name):
+        if len(name) > 24 or not name.isprintable():
             raise AuthError("error_guest_name")
-        return Identity(name)
+        return cls(name)
 
-    @contextmanager
-    def _connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=10)
-        try:
-            with connection:
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS users ("
-                    "name_key TEXT PRIMARY KEY, name TEXT NOT NULL, "
-                    "salt BLOB NOT NULL, password_hash BLOB NOT NULL)"
-                )
-                yield connection
-        finally:
-            connection.close()
-
-    def _check_rate(self, key):
-        now = time.monotonic()
-        self._attempts = {name: [t for t in times if now - t < 60]
-                          for name, times in self._attempts.items()
-                          if times and now - times[-1] < 60}
-        # Bound both one-account attacks and random-username attempts.
-        if sum(map(len, self._attempts.values())) >= 200:
-            raise AuthError("error_rate")
-        attempts = self._attempts.setdefault(key, [])
-        if len(attempts) >= 5:
-            raise AuthError("error_rate")
-        attempts.append(now)
-
-    def register(self, name, password):
-        name = self._name(name)
-        if not 10 <= len(password) <= 128:
-            raise AuthError("error_password")
-        with self._lock:
-            self._check_rate(name.casefold())
-            salt = secrets.token_bytes(16)
-            digest = pbkdf2_hmac("sha256", password.encode(), salt, PASSWORD_ITERATIONS)
-            try:
-                with self._connect() as connection:
-                    connection.execute("INSERT INTO users VALUES (?, ?, ?, ?)",
-                                       (name.casefold(), name, salt, digest))
-            except sqlite3.IntegrityError:
-                raise AuthError("error_name_taken") from None
-        return Identity(name, guest=False)
-
-    def login(self, name, password):
-        name = self._name(name)
-        if len(password) > 128:
-            raise AuthError("error_credentials")
-        with self._lock:
-            self._check_rate(name.casefold())
-            with self._connect() as connection:
-                row = connection.execute(
-                    "SELECT name, salt, password_hash FROM users WHERE name_key = ?",
-                    (name.casefold(),),
-                ).fetchone()
-            salt = row[1] if row else bytes(16)
-            digest = pbkdf2_hmac("sha256", password.encode(), salt, PASSWORD_ITERATIONS)
-            if row is None or not hmac.compare_digest(digest, row[2]):
-                raise AuthError("error_credentials")
-            self._attempts.pop(name.casefold(), None)
-        return Identity(row[0], guest=False)
+    @classmethod
+    def from_google(cls, user):
+        # Called only with UserInfo fetched by Flet from Google's server.
+        if not user or not isinstance(user.get("sub"), str) or not user["sub"]:
+            raise AuthError("google_failed")
+        name = str(user.get("given_name") or user.get("name") or "Google").strip()
+        return cls(name[:24] if name and name.isprintable() else "Google", "google:" + user["sub"])

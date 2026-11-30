@@ -8,6 +8,7 @@ import sys
 import unittest
 
 import flet as ft
+import httpx
 import msgpack
 import uvicorn
 from websockets.asyncio.client import connect
@@ -19,6 +20,25 @@ from flet_web.fastapi.flet_app_manager import app_manager
 
 
 class WebSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_runtime_files_are_revalidated_and_reuse_unchanged_bytes(self):
+        app = create_server()
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            page = await client.get("/join/ABCDEFGH")
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(page.headers["cache-control"], "no-cache")
+
+            headers = {"Accept-Encoding": "gzip"}
+            runtime = await client.head("/main.dart.js", headers=headers)
+            self.assertEqual(runtime.status_code, 200)
+            self.assertEqual(runtime.headers["content-encoding"], "gzip")
+            self.assertEqual(runtime.headers["cache-control"], "no-cache")
+            headers["If-None-Match"] = runtime.headers["etag"]
+            cached = await client.head("/main.dart.js", headers=headers)
+            self.assertEqual(cached.status_code, 304)
+            self.assertEqual(cached.headers["cache-control"], "no-cache")
+
     async def test_duplicate_cannot_steal_updates_and_reload_restores_session(self):
         pages = {}
 
@@ -47,9 +67,11 @@ class WebSessionTests(unittest.IsolatedAsyncioTestCase):
 
         async def register(stack, session_id=""):
             ws = await stack.enter_async_context(connect(f"ws://127.0.0.1:{port}/ws", user_agent_header=agent))
-            await ws.send(msgpack.packb([1, {"session_id": session_id, "page_name": "",
-                                             "page": {"width": 390, "height": 844, "web": True}}]))
-            reply = msgpack.unpackb(await asyncio.wait_for(ws.recv(), 3))
+            await ws.send(b"\x00" + msgpack.packb([1, {"session_id": session_id, "page_name": "",
+                                                       "page": {"width": 390, "height": 844, "web": True}}]))
+            frame = await asyncio.wait_for(ws.recv(), 3)
+            self.assertEqual(frame[0], 0)
+            reply = msgpack.unpackb(frame[1:])
             self.assertEqual(reply[0], 1)
             self.assertEqual(reply[1]["error"], "")
             new_id = reply[1]["session_id"]
@@ -70,7 +92,7 @@ class WebSessionTests(unittest.IsolatedAsyncioTestCase):
 
                 # The original tab still receives its own button's patch.
                 button = pages[first_id].controls[1]
-                await first.send(msgpack.packb([3, {"target": button._i, "name": "click", "data": None}]))
+                await first.send(b"\x00" + msgpack.packb([3, {"target": button._i, "name": "click", "data": None}]))
                 async def clicked_patch():
                     while b"clicked" not in await first.recv():
                         pass
