@@ -44,9 +44,12 @@ class WebSessionTests(unittest.IsolatedAsyncioTestCase):
 
         async def main(page):
             label = ft.Text("initial")
+            clicks = 0
 
             async def click(event):
-                label.value = "clicked"
+                nonlocal clicks
+                clicks += 1
+                label.value = f"clicked {clicks}"
                 page.update()
 
             page.add(label, ft.TextButton("click", on_click=click))
@@ -92,17 +95,18 @@ class WebSessionTests(unittest.IsolatedAsyncioTestCase):
 
                 # The original tab still receives its own button's patch.
                 button = pages[first_id].controls[1]
-                await first.send(b"\x00" + msgpack.packb([3, {"target": button._i, "name": "click", "data": None}]))
-                async def clicked_patch():
-                    while b"clicked" not in await first.recv():
+                async def click_and_wait(ws, expected):
+                    await ws.send(b"\x00" + msgpack.packb([3, {"target": button._i, "name": "click", "data": None}]))
+                    while expected not in await ws.recv():
                         pass
-                await asyncio.wait_for(clicked_patch(), 3)
+                await asyncio.wait_for(click_and_wait(first, b"clicked 1"), 3)
                 await first.close()
                 await until(lambda: pages[first_id].session.connection is None)
                 reloaded, reloaded_id = await register(stack, first_id)
                 self.assertEqual(first_id, reloaded_id)
-                self.assertEqual(pages[reloaded_id].controls[0].value, "clicked")
+                self.assertEqual(pages[reloaded_id].controls[0].value, "clicked 1")
                 self.assertIsNot(pages[first_id].session.connection, original)
+                await asyncio.wait_for(click_and_wait(reloaded, b"clicked 2"), 3)
         finally:
             server.should_exit = True
             await asyncio.wait_for(task, 5)

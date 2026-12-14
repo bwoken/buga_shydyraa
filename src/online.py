@@ -175,14 +175,34 @@ class RoomService:
                         side in room.rematch_votes, -side in room.rematch_votes,
                         side == room.declined_for)
 
-    def _ensure_available(self, identity):
+    def _ensure_available(self, identity, *, resume_room=None, resume_side=None):
         for room in self._rooms.values():
-            for seat in room.seats.values():
-                if not room.outcome and not seat.left and (
+            if room.outcome and room is not resume_room:
+                continue
+            for side, seat in room.seats.items():
+                if room is resume_room and side == resume_side:
+                    continue
+                if not seat.left and (
                     seat.owner == identity.session_id or
                     identity.player_id and seat.player.player_id == identity.player_id
                 ):
                     raise RoomError("error_existing_room")
+
+    def _exit_search(self, owner):
+        self._waiting.pop(owner, None)
+        self._assigned.pop(owner, None)
+
+    def _assigned_room(self, identity, now):
+        code = self._assigned.get(identity.session_id)
+        if code is not None:
+            try:
+                room = self._get(code, now)
+                return room, self._side(room, identity)
+            except RoomError as error:
+                if error.key not in ("error_room_missing", "error_membership"):
+                    raise
+                del self._assigned[identity.session_id]
+        return None
 
     def _new_room(self, guests, now, time_control):
         if len(self._rooms) >= MAX_ROOMS:
@@ -205,8 +225,10 @@ class RoomService:
             else:
                 self._guests.discard(owner)
                 self._waiting.pop(owner, None)
-            if code := self._assigned.get(owner):
-                self.presence(code, identity, connected)
+            now = self._clock()
+            if assigned := self._assigned_room(identity, now):
+                room, side = assigned
+                self._set_presence(room, side, connected, now)
 
     def start_search(self, identity):
         owner = identity.session_id
@@ -214,7 +236,9 @@ class RoomService:
             if owner not in self._guests:
                 raise RoomError("error_search_offline")
             if owner in self._assigned:
-                return self.search_status(identity)
+                status = self.search_status(identity)
+                if status.match:
+                    return status
             self.tick()
             self._ensure_available(identity)
             if owner in self._waiting:
@@ -223,6 +247,8 @@ class RoomService:
                 raise RoomError("error_server_full")
             if self._waiting:
                 first, opponent = next(iter(self._waiting.items()))
+                if identity.player_id and identity.player_id == opponent.player_id:
+                    raise RoomError("error_existing_room")
                 side = secrets.choice((BULL, BOY))
                 room = self._new_room({side: opponent, -side: identity}, self._clock(), DEFAULT_TIME_CONTROL)
                 del self._waiting[first]
@@ -234,10 +260,11 @@ class RoomService:
     def search_status(self, identity):
         with self._lock:
             match = None
-            if code := self._assigned.pop(identity.session_id, None):
-                now = self._clock()
-                room = self._get(code, now)
-                match = self._view(room, self._side(room, identity), now)
+            now = self._clock()
+            if assigned := self._assigned_room(identity, now):
+                room, side = assigned
+                match = self._view(room, side, now)
+                del self._assigned[identity.session_id]
             return MatchSearch(len(self._guests), len(self._waiting), match)
 
     def cancel_search(self, identity):
@@ -256,7 +283,7 @@ class RoomService:
             now = self._clock()
             self._ensure_available(identity)
             room = self._new_room({side: identity}, now, time_control)
-            self._waiting.pop(identity.session_id, None)
+            self._exit_search(identity.session_id)
             return self._view(room, side, now)
 
     def preview(self, code):
@@ -275,26 +302,32 @@ class RoomService:
             room = self._get(code, now)
             for side, seat in room.seats.items():
                 if not seat.left and seat.owner == identity.session_id:
+                    self._ensure_available(identity, resume_room=room, resume_side=side)
+                    self._exit_search(identity.session_id)
                     return self._view(room, side, now)
             _, side, _ = self.preview(code)
             self._ensure_available(identity)
             room.seats[side] = Seat(identity, identity.session_id)
             room.turn_started = now
             room.revision += 1
-            self._waiting.pop(identity.session_id, None)
+            self._exit_search(identity.session_id)
             return self._view(room, side, now)
+
+    def _set_presence(self, room, side, connected, now):
+        seat = room.seats[side]
+        if connected == (seat.offline_since is None):
+            return
+        room.rematch_votes.clear()
+        seat.offline_since = None if connected else now
+        room.revision += 1
+        self._settle(room, now)
 
     def presence(self, code, identity, connected):
         with self._lock:
             now = self._clock()
             room = self._get(code, now)
             side = self._side(room, identity)
-            seat = room.seats[side]
-            if (connected and seat.offline_since is not None) or (not connected and seat.offline_since is None):
-                room.rematch_votes.clear()
-                seat.offline_since = None if connected else now
-                room.revision += 1
-                self._settle(room, now)
+            self._set_presence(room, side, connected, now)
 
     def resume(self, code, ticket, identity):
         with self._lock:
@@ -304,10 +337,12 @@ class RoomService:
                 if not seat.left and secrets.compare_digest(seat.ticket, ticket):
                     if seat.offline_since is None and seat.owner != identity.session_id:
                         raise RoomError("seat_active")
+                    self._ensure_available(identity, resume_room=room, resume_side=side)
+                    if self._assigned.get(seat.owner) == room.code:
+                        del self._assigned[seat.owner]
+                    self._exit_search(identity.session_id)
                     seat.owner = identity.session_id
-                    seat.offline_since = None
-                    room.revision += 1
-                    self._settle(room, now)
+                    self._set_presence(room, side, True, now)
                     return self._view(room, side, now)
             raise RoomError("error_membership")
 
@@ -386,6 +421,7 @@ class RoomService:
             room.revision += 1
             if len(room.rematch_votes) == 2:
                 for old_side, voter in room.rematch_votes.items():
+                    self._exit_search(voter.session_id)
                     room.seats[old_side].player = voter
                 room = _Room(code, {-s: seat for s, seat in room.seats.items()}, now, room.time_control,
                              revision=room.revision, turn_started=now)
@@ -412,6 +448,8 @@ class RoomService:
             side = self._side(room, identity)
             if game_id is not None and room.game_id != game_id:
                 raise RoomError("error_revision")
+            if self._assigned.get(identity.session_id) == room.code:
+                del self._assigned[identity.session_id]
             if len(room.seats) == 1:
                 del self._rooms[room.code]
                 return

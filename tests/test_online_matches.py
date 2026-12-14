@@ -191,6 +191,80 @@ class MatchSearchTests(unittest.TestCase):
 
 
 class OnlineFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_return_ticket_warning_only_applies_to_the_current_seat(self):
+        rooms = RoomService()
+        app = GameApp(FakePage())
+        with patch("app.ROOMS", rooms):
+            await app.mount()
+            app.preferences = AsyncMock()
+            app.preferences.set.return_value = False
+            await app.create_room()
+            self.assertEqual(app.notice, "storage_unavailable")
+            old = app.room
+            app.preferences.remove.side_effect = TimeoutError
+            await app.leave_room(sandbox=True)
+            self.assertEqual(app.mode, "sandbox")
+            self.assertEqual(app.notice, "")
+            await app.remember(old)
+            self.assertEqual(app.notice, "")
+            await app.close()
+
+    async def test_late_ticket_read_preserves_a_local_move(self):
+        rooms = RoomService()
+        owner = Identity.as_guest()
+        old = rooms.create(owner)
+        rooms.presence(old.code, owner, False)
+        app = GameApp(FakePage())
+        reading, release = asyncio.Event(), asyncio.Event()
+
+        async def read_ticket(key):
+            reading.set()
+            await release.wait()
+            return old.ticket
+
+        with patch("app.ROOMS", rooms):
+            await app.mount()
+            app.preferences = AsyncMock()
+            app.preferences.get_keys.return_value = [f"buga.seat.{old.code}.test"]
+            app.preferences.get.side_effect = read_ticket
+            task = asyncio.create_task(app.open_web_route("/", restore=True))
+            await asyncio.wait_for(reading.wait(), 2)
+            await app.on_node(7)
+            await app.on_node(3)
+            release.set()
+            await asyncio.wait_for(task, 2)
+            self.assertIsNone(app.room)
+            self.assertEqual(app.game.board[3], BULL)
+            self.assertIn(old.side, rooms.read(old.code, owner).offline)
+            await app.close()
+
+    async def test_failed_cancel_and_poll_retry_the_assigned_match(self):
+        rooms = RoomService()
+        first, second = GameApp(FakePage()), GameApp(FakePage())
+        with patch("app.ROOMS", rooms):
+            await first.mount()
+            await second.mount()
+            try:
+                await first.toggle_match_search()
+                await second.toggle_match_search()
+                failed = asyncio.Event()
+                def unavailable(identity):
+                    failed.set()
+                    raise RoomError("error_storage")
+                with patch.object(rooms, "search_status", side_effect=unavailable):
+                    await first.cancel_match_search()
+                    self.assertIsNotNone(first.match_search)
+                    failed.clear()
+                    await asyncio.wait_for(failed.wait(), 2)
+                async def delivered():
+                    while first.room is None:
+                        await asyncio.sleep(.01)
+                await asyncio.wait_for(delivered(), 2)
+                self.assertEqual(first.room.game_id, second.room.game_id)
+            finally:
+                await first.close()
+                await second.close()
+
     async def test_guest_search_counters_cancel_on_close_and_enter_same_match(self):
         rooms = RoomService()
         first, second, visitor = (GameApp(FakePage()) for _ in range(3))

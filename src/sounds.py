@@ -52,14 +52,8 @@ class GameSounds:
 
     def _player(self, filename):
         if filename not in self.players:
-            ready = asyncio.Event()
-
-            async def loaded(event):
-                ready.set()
-
-            audio = Audio(src=f"sounds/{filename}", volume=0.65, release_mode=ReleaseMode.STOP,
-                          on_loaded=loaded)
-            self.players[filename] = (audio, ready)
+            self.players[filename] = Audio(src=(ASSETS_DIR / "sounds" / filename).read_bytes(),
+                                          volume=0.65, release_mode=ReleaseMode.STOP)
         return self.players[filename]
 
     def play(self, cue):
@@ -72,11 +66,9 @@ class GameSounds:
 
     async def _play(self, filename, generation):
         try:
-            audio, ready = self._player(filename)
-            if not ready.is_set():
-                await asyncio.wait_for(ready.wait(), timeout=5)
             if generation != self.generation or not self.enabled.value:
                 return
+            audio = self._player(filename)
             await asyncio.wait_for(audio.play(), timeout=5)
-        except (RuntimeError, TimeoutError):
+        except (RuntimeError, asyncio.TimeoutError, TimeoutError):
             LOGGER.info("Could not play %s", filename, exc_info=True)

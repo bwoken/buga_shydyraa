@@ -76,6 +76,13 @@ CAPTURE_PATHS = {1: [(3, 7)],
  34: [(31, 27)],
  35: [(32, 27), (34, 33)]}
 
+# Reverse index for the boy on the jumped node: possible (bull, landing) pairs.
+CAPTURES_OVER = {
+    node: tuple((start, end) for start, jumps in CAPTURE_PATHS.items()
+                for middle, end in jumps if middle == node)
+    for node in BOARD_NEIGHBORS
+}
+
 NODE_COORDS = {1: (180.0, 25.0),
  2: (110.0, 95.0),
  3: (180.0, 95.0),

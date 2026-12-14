@@ -20,6 +20,18 @@ from logic import BULL, BOY, BULLS_WIN, BOYS_WIN, MOVES_WITHOUT_CAPTURE_LIMIT
 from sounds import GameSounds
 
 
+def has_winning_move(game):
+    """Look exactly one turn ahead on a private copy for the evaluation bar."""
+    winning_result = BULLS_WIN if game.current_turn == BULL else BOYS_WIN
+    preview = game.clone(for_search=True)
+    for move in game.get_all_legal_moves():
+        preview.apply_generated_move(move)
+        if preview.check_winner() == winning_result:
+            return True
+        preview.undo_last()
+    return False
+
+
 class PlayerClocks:
     def __init__(self, compact=False):
         self.cards = []
@@ -65,21 +77,35 @@ class PlayerClocks:
 
 
 class AnalysisScale:
-    def __init__(self):
-        self.fill = ft.Container(left=0, right=0, bottom=0, bgcolor=INK)
-        self.track = ft.Container(ft.Stack([self.fill]), width=ANALYSIS_RAIL_WIDTH, top=0, bottom=0,
-                                  left=(ANALYSIS_LABEL_WIDTH - ANALYSIS_RAIL_WIDTH) / 2, bgcolor=ACCENT,
+    def __init__(self, *, horizontal=False):
+        self.horizontal = horizontal
+        self.fill = ft.Container(left=0, bottom=0, bgcolor=INK)
+        self.track = ft.Container(ft.Stack([self.fill]), bgcolor=ACCENT,
                                   border_radius=4, clip_behavior=ft.ClipBehavior.HARD_EDGE)
         self.value = ft.Text(size=10, weight=ft.FontWeight.BOLD, font_family="Roboto Mono", no_wrap=True)
-        self.marker = ft.Container(self.value, left=0, right=0, height=18, bgcolor=BACKGROUND, border_radius=5,
+        self.marker = ft.Container(self.value, height=MOBILE_ANALYSIS, bgcolor=BACKGROUND, border_radius=5,
                                    alignment=ft.Alignment.CENTER)
-        self.control = ft.Container(ft.Stack([self.track, self.marker]), width=ANALYSIS_LABEL_WIDTH, visible=False)
+        self.control = ft.Container(ft.Stack([self.track, self.marker]), visible=False)
+        if horizontal:
+            self.fill.top = self.track.left = self.track.right = self.marker.top = 0
+            self.track.top = self.track.bottom = 5
+            self.marker.width = ANALYSIS_LABEL_WIDTH
+            self.control.height = MOBILE_ANALYSIS
+        else:
+            self.fill.right = self.track.top = self.track.bottom = self.marker.left = self.marker.right = 0
+            self.track.width = ANALYSIS_RAIL_WIDTH
+            self.track.left = (ANALYSIS_LABEL_WIDTH - ANALYSIS_RAIL_WIDTH) / 2
+            self.control.width = ANALYSIS_LABEL_WIDTH
 
-    def refresh(self, height, share, number, description):
-        self.control.height = height
-        boundary = height * (1 - share)
-        self.fill.height = height - boundary
-        self.marker.top = max(0, min(height - self.marker.height, boundary - self.marker.height / 2))
+    def refresh(self, length, share, number, description):
+        if self.horizontal:
+            self.control.width = length
+            self.fill.width = length * share
+            self.marker.left = max(0, min(length - self.marker.width, self.fill.width - self.marker.width / 2))
+        else:
+            self.control.height = length
+            self.fill.height = length * share
+            self.marker.top = max(0, min(length - self.marker.height, length - self.fill.height - self.marker.height / 2))
         self.value.value = number
         self.value.color = INK if share >= 0.5 else ACCENT
         self.control.tooltip = f"{description} · {number}"
@@ -121,6 +147,9 @@ class GameView:
             for label, color in zip(self.legend_labels, (LEGAL_STEP, LEGAL_CAPTURE))], spacing=16)
         self.desktop_clocks = PlayerClocks()
         self.analysis_scale = AnalysisScale()
+        self.mobile_scale = AnalysisScale(horizontal=True)
+        self._evaluated_position = None
+        self._win_in_one = False
         self.hint_button = ft.OutlinedButton("", icon=ft.Icons.LIGHTBULB_OUTLINE, on_click=app.request_hint)
         self.game_card = self.card([self.status, self.desktop_clocks.control, ft.Container(self.progress, height=3),
                                     self.notice, self.hint_button, self.footer, self.legend])
@@ -136,15 +165,15 @@ class GameView:
         self.sidebar = ft.Container(self.sidebar_column)
 
         # Secondary controls remain in memory and are mounted only in a panel.
-        self.new_game_label = self.text("", 11, MUTED)
         self.start = ft.FilledButton("", on_click=app.start_game)
-        app.mode_picker.expand = app.side_picker.expand = True
         app.mode_picker.on_select = self.change_game_setup
-        self.watch_pickers = {side: ft.Dropdown(value="smart", text_size=13, content_padding=10, expand=True)
+        app.mode_picker.expanded_insets = app.side_picker.expanded_insets = 0
+        self.watch_pickers = {side: ft.Dropdown(value="smart", text_size=13, content_padding=10, expanded_insets=0)
                               for side in (BULL, BOY)}
-        self.watch_options = ft.Row(list(self.watch_pickers.values()), spacing=10, visible=False)
-        self.settings_card = self.card([self.new_game_label,
-            ft.Row([app.mode_picker, app.side_picker], spacing=10), self.watch_options, self.start])
+        self.watch_options = ft.Column(list(self.watch_pickers.values()), spacing=8, visible=False,
+                                       horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        self.settings_card = self.card([app.mode_picker, app.side_picker, self.watch_options, self.start])
+        self.settings_card.content.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
         self.find_match = ft.FilledButton("", on_click=app.toggle_match_search)
         self.match_status = self.text("", 14)
         self.match_counts = self.text("", 13, MUTED)
@@ -153,11 +182,12 @@ class GameView:
         self.create = ft.OutlinedButton("", on_click=app.create_room)
         self.time_control = ft.Dropdown(value=DEFAULT_TIME_CONTROL, width=160, text_size=13,
                                         options=[ft.DropdownOption(control) for control in TIME_CONTROLS])
+        self.room_side_picker = ft.Dropdown(value=str(BULL), width=160, text_size=13)
         self.join = ft.FilledButton("", on_click=app.join_room)
         app.code_field.expand = True
         self.online_hint = self.text("", 12, MUTED)
         self.private_room_form = ft.Column([self.play_friend_label,
-                                           ft.Row([self.time_control, self.create], wrap=True),
+                                           ft.Row([self.room_side_picker, self.time_control, self.create], wrap=True),
                                            ft.Row([app.code_field, self.join]), self.online_hint], spacing=8)
         self.online_card = self.card([self.find_match, self.match_details, self.private_room_form])
         self.invite = ft.TextField(read_only=True)
@@ -174,33 +204,36 @@ class GameView:
         self.online_panel = ft.Column([self.online_card, self.room_card], spacing=0)
         self.draft = self.text("", 11, LEGAL_STEP, visible=False)
         self.settings_info = ft.TextButton("", icon=ft.Icons.INFO_OUTLINE, on_click=self.open_information)
-        self.preferences = self.card([app.language_picker, app.reduce_motion_switch, self.settings_info, app.number_switch,
-                                     app.analysis_switch, self.draft, self.sounds.enabled])
+        self.settings_rules = ft.TextButton("", icon=ft.Icons.MENU_BOOK, on_click=app.show_rules)
+        self.preferences = self.card([app.language_picker, self.draft, self.sounds.enabled,
+                                     app.reduce_motion_switch, app.analysis_switch, app.number_switch,
+                                     self.settings_info, self.settings_rules])
         self.detail_stats = self.text("", 15)
         self.detail_hint = self.text("", 13, MUTED)
-        self.detail_rules = ft.TextButton("", on_click=app.show_rules)
-        self.information = self.card([self.detail_stats, self.detail_hint, self.detail_rules])
+        self.information = self.card([self.detail_stats, self.detail_hint])
 
         # Mobile controls have fixed heights; variable labels cannot move the board.
-        self.mobile_title = self.text("", 16, weight=ft.FontWeight.BOLD, expand=True, max_lines=1)
-        self.mobile_guest = ft.IconButton(ft.Icons.PERSON_OUTLINE, on_click=app.show_guest_name)
+        self.mobile_title = self.text("", 15, weight=ft.FontWeight.BOLD, expand=True, max_lines=2)
+        self.landscape_title = self.text("", 15, weight=ft.FontWeight.BOLD)
+        self.mobile_guest = ft.IconButton(ft.Icons.PERSON_OUTLINE, width=44, on_click=app.show_guest_name)
         self.mobile_language = self._language_menu(icon=ft.Icons.LANGUAGE, width=44)
         self.mobile_analysis_toggle = self._analysis_button()
-        self.mobile_settings = ft.IconButton(ft.Icons.SETTINGS, on_click=self.open_settings)
+        self.mobile_analysis_toggle.width = 80
+        self.mobile_settings = ft.IconButton(ft.Icons.SETTINGS, width=44, on_click=self.open_settings)
         self.mobile_clocks = PlayerClocks(compact=True)
         self.mobile_header = ft.Row([self.mobile_title, self.mobile_clocks.control, self.mobile_guest,
                                      self.mobile_language, self.mobile_analysis_toggle, self.mobile_settings],
                                     height=MOBILE_HEADER, spacing=0)
         self.mobile_turn = self.text("", 12, weight=ft.FontWeight.BOLD, expand=True, max_lines=2)
-        self.mobile_counts = self.text("", 11, MUTED, max_lines=2)
+        self.mobile_counts = self.text("", 11, MUTED, max_lines=2, no_wrap=True, text_align=ft.TextAlign.RIGHT)
+        self.mobile_hint_button = ft.FilledTonalButton("", icon=ft.Icons.LIGHTBULB_OUTLINE, height=44,
+            style=ft.ButtonStyle(icon_size=16, padding=ft.Padding.symmetric(horizontal=8),
+                                 text_style=ft.TextStyle(size=12)), on_click=app.request_hint, visible=False)
         self.mobile_progress = ft.ProgressBar(color=ACCENT, bar_height=3, visible=False)
         self.mobile_status = ft.Column([
-            ft.Row([self.mobile_turn, self.mobile_counts], height=MOBILE_STATUS - 3, spacing=8),
+            ft.Row([self.mobile_turn, self.mobile_counts], height=MOBILE_STATUS - 3, spacing=6),
             ft.Container(self.mobile_progress, height=3),
         ], height=MOBILE_STATUS, spacing=0, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
-        self.mobile_hint_button = ft.OutlinedButton("", icon=ft.Icons.LIGHTBULB_OUTLINE, on_click=app.request_hint,
-                                                   height=44, style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8)))
-        self.mobile_hint_row = ft.Row([self.mobile_hint_button], height=MOBILE_ANALYSIS, visible=False)
         self.mobile_undo = ft.IconButton(ft.Icons.UNDO, on_click=app.undo, width=44, height=44)
         self.mobile_watch_toggle = ft.IconButton(ft.Icons.PAUSE, on_click=app.toggle_watching,
                                                  width=44, height=44, visible=False)
@@ -213,14 +246,21 @@ class GameView:
         self.mobile_mute = self._sound_button()
         self.mobile_actions = ft.Row([self.mobile_undo, self.mobile_watch_toggle, self.mobile_new,
                                       self.mobile_online, self.mobile_mute], height=MOBILE_ACTIONS, spacing=4)
-        self.board_card = ft.Container(self.board.control, padding=BOARD_PADDING,
+        self.board_card = ft.Container(self.board.surface, padding=BOARD_PADDING,
                                         bgcolor=SURFACE, border_radius=18)
         self.analysis_slot = ft.Container(self.analysis_scale.control, width=ANALYSIS_LABEL_WIDTH, visible=False)
         self.board_group = ft.Row([self.analysis_slot, self.board_card], spacing=ANALYSIS_RAIL_GAP, tight=True,
                                   vertical_alignment=ft.CrossAxisAlignment.CENTER)
-        self.mobile_board_holder = ft.Container(self.board_group, expand=True, alignment=ft.Alignment.CENTER)
+        self.mobile_scale_slot = ft.Container(self.mobile_scale.control, height=MOBILE_ANALYSIS)
+        self.hint_corner = ft.Container(right=3, top=3)
+        self.mobile_board_stack = ft.Stack([self.board_card, self.hint_corner])
+        self.mobile_board = ft.Column([self.mobile_scale_slot, self.mobile_board_stack], tight=True, spacing=2,
+                                      horizontal_alignment=ft.CrossAxisAlignment.CENTER)
+        self.mobile_board_holder = ft.Container(self.mobile_board, expand=True, alignment=ft.Alignment.CENTER)
+        self.landscape_hint = ft.Container()
         self.mobile_side = ft.Container(ft.Column([
-            self.mobile_header, self.mobile_status, self.mobile_hint_row, ft.Container(expand=True), self.mobile_actions], spacing=4))
+            self.landscape_title, self.mobile_header, self.mobile_status,
+            self.landscape_hint, ft.Container(expand=True), self.mobile_actions], spacing=4))
         self.body_slot = ft.Container()
         self.root = ft.Container(self.body_slot)
         self.body, self.compact, self.layout = None, None, None
@@ -253,7 +293,8 @@ class GameView:
                              enable_feedback=False)
 
     def _analysis_button(self):
-        return ft.OutlinedButton("", width=68, height=36, on_click=self.app.toggle_analysis)
+        return ft.Switch(value=False, label_text_style=ft.TextStyle(size=12),
+                         on_change=self.app.toggle_analysis)
 
     def update_sound_shortcuts(self):
         enabled = self.sounds.enabled.value
@@ -265,18 +306,19 @@ class GameView:
         a, t = self.app, self.app.t
         if self._language == a.language:
             return
-        for control, key in ((self.title, "title"), (self.mobile_title, "title"),
+        for control, key in ((self.title, "title"), (self.mobile_title, "title"), (self.landscape_title, "title"),
                              (self.subtitle, "subtitle"), (self.draft, "draft"),
                              (self.play_friend_label, "play_friend"),
-                             (self.new_game_label, "new_game"), (self.leave_hint, "leave_hint"),
+                             (self.leave_hint, "leave_hint"),
                              (self.stats_label, "statistics")):
             control.value = t(key)
         for control, key in ((self.undo, "undo"), (self.start, "start"),
                              (self.create, "create_room"), (self.join, "join"),
-                             (self.leave, "leave"), (self.rules, "rules"), (self.detail_rules, "rules"),
-                             (self.settings_info, "more")):
+                             (self.leave, "leave"), (self.rules, "rules"), (self.settings_rules, "rules"),
+                             (self.settings_info, "statistics")):
             control.content = t(key)
         for control, key in ((a.mode_picker, "mode"), (a.side_picker, "your_side"),
+                             (self.room_side_picker, "your_side"),
                              (a.code_field, "room_code"), (a.number_switch, "node_numbers"),
                              (a.reduce_motion_switch, "reduce_motion"),
                              (a.analysis_switch, "analysis_scale"),
@@ -288,7 +330,8 @@ class GameView:
             control.tooltip = t(key)
         a.mode_picker.options = [ft.DropdownOption(mode, t(f"mode_{mode}"))
                                  for mode in ("local", *BOT_LEVELS, "spectate")]
-        a.side_picker.options = [ft.DropdownOption(str(side), a.side_name(side)) for side in (BULL, BOY)]
+        for picker in (a.side_picker, self.room_side_picker):
+            picker.options = [ft.DropdownOption(str(side), a.side_name(side)) for side in (BULL, BOY)]
         for side, picker in self.watch_pickers.items():
             picker.label = a.side_name(side)
             picker.options = [ft.DropdownOption(level, t(f"level_{level}")) for level in BOT_LEVELS]
@@ -304,13 +347,17 @@ class GameView:
         self.draft.visible = a.language == "tyv"
         self._language = a.language
 
-    def _update_board(self):
+    def _update_board(self, dropped_move=None):
         a = self.app
         legal = a.game.get_legal_moves_for_node(a.selected) if a.selected else []
         placing = a.game.current_turn == BOY and a.game.unused_boys > 0
         position = (a.generation, a.room.revision if a.room else len(a.game.history))
+        outcome = a.room.outcome if a.room else None
         self.board.update(a.game, a.selected, legal, width=self.layout.board_width,
-                          show_numbers=a.number_switch.value,
+                          height=self.layout.board_height,
+                          finished=outcome is not None, winner=outcome.winner if outcome else None,
+                          dropped_move=dropped_move,
+                          landscape=self.layout.landscape, show_numbers=a.number_switch.value,
                           language=a.language, animations=not a.reduce_motion_switch.value,
                           drag_enabled=a.can_play() and not placing, drag_position=position, hint=a.hint_move)
 
@@ -364,11 +411,11 @@ class GameView:
             if self.app.mode_picker.value == "local":
                 self.app.mode_picker.value = "smart"
             await self.change_game_setup()
-            self._show_panel("new_game", self.settings_card, 260)
+            self._show_panel("new_game", self.settings_card, 305)
 
     async def change_game_setup(self, e=None):
         watching = self.app.mode_picker.value == "spectate"
-        self.app.side_picker.visible = not watching
+        self.app.side_picker.visible = self.app.mode_picker.value in BOT_LEVELS
         self.watch_options.visible = watching
 
     async def open_online(self, e=None):
@@ -378,7 +425,7 @@ class GameView:
         self._show_panel("settings", self.preferences, 325)
 
     async def open_information(self, e=None):
-        self._show_panel("more", self.information, 300)
+        self._show_panel("statistics", self.information, 300)
 
     def _show_panel(self, key, content, desired_height):
         if self._panel is not None:
@@ -393,18 +440,24 @@ class GameView:
         self._panel_close = ft.TextButton(t("close"), on_click=lambda e: self.dismiss_panel())
         self._panel_notice = self.text(t(self.app.notice) if self.app.notice else "", 13, LEGAL_STEP,
                                        visible=bool(self.app.notice))
-        panel_content = ft.Column([content, self._panel_notice], spacing=8)
+        panel_content = ft.Column([content, self._panel_notice], spacing=8,
+                                  horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
         height = min(desired_height, self.layout.main_height * 0.7)
         if self.layout.compact:
             panel_body = ft.Container(ft.Column([
                 ft.Row([self._panel_title, self._panel_close], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Column([panel_content], height=height, scroll=ft.ScrollMode.AUTO),
-            ], tight=True), padding=16, width=self.layout.content_width)
-            self._panel = ft.BottomSheet(panel_body, scrollable=True, show_drag_handle=True,
+                ft.Container(ft.Column([panel_content], scroll=ft.ScrollMode.AUTO,
+                                       horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+                             height=height, expand_loose=True, expand=True),
+            ], tight=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+                padding=16, width=self.layout.content_width)
+            safe_body = ft.SafeArea(content=panel_body, avoid_intrusions_top=False)
+            self._panel = ft.BottomSheet(safe_body, scrollable=True, show_drag_handle=True,
                                          use_safe_area=True, bgcolor=SURFACE, on_dismiss=self._panel_dismissed)
         else:
             self._panel = ft.AlertDialog(title=self._panel_title,
-                content=ft.Column([panel_content], width=440, height=height, scroll=ft.ScrollMode.AUTO),
+                content=ft.Column([panel_content], width=440, height=height, scroll=ft.ScrollMode.AUTO,
+                                  horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
                 actions=[self._panel_close], bgcolor=SURFACE, on_dismiss=self._panel_dismissed)
         page.show_dialog(self._panel)
 
@@ -485,42 +538,57 @@ class GameView:
 
     def _update_analysis(self, available, show_scale, result):
         a, t = self.app, self.app.t
-        self.mobile_hint_row.visible = a.playing_bot
         a.analysis_switch.visible = available
         self.analysis_slot.visible = available
         self.analysis_slot.height = self.board.control.height
         for toggle in (self.analysis_toggle, self.mobile_analysis_toggle):
             toggle.visible = available
-            toggle.content = t("analysis_shortcut")
+            toggle.label = t("analysis_shortcut")
+            toggle.value = show_scale
             toggle.tooltip = t("analysis_hide" if show_scale else "analysis_show")
-            toggle.style = ft.ButtonStyle(color=ACCENT if show_scale else INK, padding=4,
-                                          bgcolor="#24463A" if show_scale else None, text_style=ft.TextStyle(size=12))
+        hint_label = t("hint_busy" if a.hint_pending else "hint_hide" if a.hint_move else "hint_request")
+        self.hint_button.content = hint_label
+        self.mobile_hint_button.content = t("hint_short")
+        self.mobile_hint_button.icon = ft.Icons.LIGHTBULB if a.hint_move else ft.Icons.LIGHTBULB_OUTLINE
         for button in (self.hint_button, self.mobile_hint_button):
             button.visible = a.playing_bot
             button.disabled = a.hint_pending or not a.playing_bot or not a.can_play()
-            button.content = t("hint_busy" if a.hint_pending else "hint_hide" if a.hint_move else "hint_request")
-            button.tooltip = (t("hint_destination", node=a.hint_move.end) if a.hint_move else None)
-        self.analysis_scale.control.visible = show_scale
+            button.tooltip = t("hint_destination", node=a.hint_move.end) if a.hint_move else hint_label
+        self.mobile_hint_button.visible = a.playing_bot and not result
+        self.analysis_scale.control.visible = show_scale and not self.layout.compact
+        self.mobile_scale_slot.visible = available
+        self.mobile_scale.control.visible = show_scale and self.layout.compact
         if show_scale:
+            side = a.game.current_turn
+            position = a.game.position_key()
+            if not result and position != self._evaluated_position:
+                self._win_in_one = has_winning_move(a.game)
+                self._evaluated_position = position
             if result:
                 share, number = {BULLS_WIN: (1.0, "+∞"), BOYS_WIN: (0.0, "−∞")}.get(result, (0.5, "0.0"))
+            elif self._win_in_one:
+                share, number = (0.96 if side == BULL else 0.04), "#1"
             else:
                 score = evaluate_position(a.game)
                 share = 0.5 + 0.5 * score / (abs(score) + 600)
                 rounded = round(score / 100, 1)
                 number = f"{rounded:+.1f}" if rounded else "0.0"
-            description = (t("analysis_even") if number == "0.0" else
+            description = (t("analysis_win_in_one", side=a.side_name(side)) if not result and self._win_in_one else
+                           t("analysis_even") if number == "0.0" else
                            t("analysis_advantage", side=a.side_name(BULL if share > 0.5 else BOY)))
-            self.analysis_scale.refresh(self.board.control.height, share, number, description)
+            if self.layout.compact:
+                self.mobile_scale.refresh(self.board.control.width, share, number, description)
+            else:
+                self.analysis_scale.refresh(self.board.control.height, share, number, description)
 
-    def render(self, *, flush=True):
+    def render(self, *, flush=True, dropped_move=None):
         ft.context.disable_auto_update()
         a, t, page = self.app, self.app.t, self.app.page
         page.title = t("window_title")
         width, height = a.viewport_size or (page.width or 1000, page.height or 800)
         analysis_available = a.analysis_available
         show_scale = a.analysis_switch.value and analysis_available
-        self.layout = layout = fit_layout(width, height, analysis_slot=analysis_available, hint_row=a.playing_bot)
+        self.layout = layout = fit_layout(width, height, analysis_slot=analysis_available)
         self.root.width, self.root.height = layout.content_width, layout.main_height
         self.body_slot.height = layout.main_height
         self.board_card.width = layout.board_width + 2 * BOARD_PADDING
@@ -528,7 +596,7 @@ class GameView:
         self.mobile_side.width, self.mobile_side.height = layout.sidebar_width, layout.main_height
         self._localize()
         self.update_sound_shortcuts()
-        self._update_board()
+        self._update_board(dropped_move)
         result = a.game.check_winner()
         self._update_analysis(analysis_available, show_scale, result)
         if a.room and a.room.outcome:
@@ -556,10 +624,11 @@ class GameView:
         timed = bool(a.room and a.room.ready)
         clocks = self.mobile_clocks if layout.compact else self.desktop_clocks
         self.mobile_clocks.control.visible = self.desktop_clocks.control.visible = timed
-        self.mobile_title.visible = self.mobile_guest.visible = not timed
+        self.mobile_guest.visible = not timed
+        self.mobile_title.visible = not timed and not layout.landscape
+        self.landscape_title.visible = not timed
         header_width = layout.sidebar_width if layout.landscape else layout.content_width
         self.mobile_language.visible = header_width >= (400 if timed else 344)
-        self.settings_info.visible = layout.compact
         self.new_game.visible = not timed or bool(a.room.outcome)
         self.legend.visible = not timed
         if timed:
@@ -620,7 +689,8 @@ class GameView:
         remaining = sum(p == BOY for p in a.game.board.values()) + a.game.unused_boys
         self.reserve.value, self.captured.value = t("reserve", count=a.game.unused_boys), t("captured", count=24 - remaining)
         self.quiet.value = t("quiet", count=a.game.moves_without_capture, limit=MOVES_WITHOUT_CAPTURE_LIMIT)
-        self.mobile_counts.value = t("reserve_short", count=a.game.unused_boys) + " · " + t("captured_short", count=24 - remaining)
+        self.mobile_counts.value = "\n".join((t("reserve_short", count=a.game.unused_boys),
+                                              t("captured_short", count=24 - remaining)))
         self.search.visible = bool(a.search_stats)
         if a.search_stats:
             self.search.value = t("search", depth=a.search_stats[0], nodes=a.search_stats[1])
@@ -639,9 +709,11 @@ class GameView:
         if self._body_mode != body_mode:
             self._body_mode = body_mode
             self.compact = layout.compact
-            self.body = (ft.Row([self.board_group, self.mobile_side], spacing=16,
+            self.hint_corner.content = self.mobile_hint_button if layout.compact and not layout.landscape else None
+            self.landscape_hint.content = self.mobile_hint_button if layout.landscape else None
+            self.body = (ft.Row([self.mobile_board, self.mobile_side], spacing=16,
                                vertical_alignment=ft.CrossAxisAlignment.CENTER) if layout.landscape else
-                         ft.Column([self.mobile_header, self.mobile_status, self.mobile_hint_row,
+                         ft.Column([self.mobile_header, self.mobile_status,
                                     self.mobile_board_holder, self.mobile_actions],
                                    spacing=4, height=layout.main_height,
                                    horizontal_alignment=ft.CrossAxisAlignment.CENTER) if layout.compact else

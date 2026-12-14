@@ -3,7 +3,7 @@
 Draw limits and the bull victory threshold belong to this app's rule variant.
 """
 
-from copy import deepcopy
+from copy import copy
 from typing import Literal, NamedTuple
 
 from topology import NODE_COORDS, BOARD_NEIGHBORS, CAPTURE_PATHS
@@ -62,9 +62,15 @@ class BugaGame:
     def position_key(self):
         return tuple(self.board.values()), self.current_turn, self.unused_boys
 
-    def clone(self):
-        """A worker or client snapshot must never mutate the live game."""
-        return deepcopy(self)
+    def clone(self, *, for_search=False):
+        """Copy mutable boards. Position keys are immutable, even across undo."""
+        game = copy(self)
+        game.board = self.board.copy()
+        game.position_history = self.position_history.copy()
+        game.history = [] if for_search else [
+            (side, (snapshot[0].copy(), *snapshot[1:])) for side, snapshot in self.history
+        ]
+        return game
 
     def last_move(self):
         """Return the latest recorded move, including a placement."""
@@ -77,19 +83,14 @@ class BugaGame:
         return (self.board.copy(), self.current_turn, self.unused_boys,
                 self.moves_without_capture, len(self.position_history))
 
-    def _restore_snapshot(self, snapshot):
-        board, turn, reserve, quiet_plies, history_length = snapshot
-        self.board = board.copy()
-        self.current_turn = turn
-        self.unused_boys = reserve
-        self.moves_without_capture = quiet_plies
-        del self.position_history[history_length:]
-
     def undo_last(self):
         if not self.history:
             return False
         _, snapshot = self.history.pop()
-        self._restore_snapshot(snapshot)
+        # The popped entry owns this independent board. Transfer it back in O(1).
+        (self.board, self.current_turn, self.unused_boys,
+         self.moves_without_capture, history_length) = snapshot
+        del self.position_history[history_length:]
         return True
 
     def undo_player_move(self, player_side):
@@ -146,37 +147,43 @@ class BugaGame:
             return self.make_move(start, end, save_undo)
         return False
 
-    def _finish_move(self, captured=False):
-        self.moves_without_capture = 0 if captured else self.moves_without_capture + 1
+    def apply_generated_move(self, move, *, save_undo=True):
+        """Apply a legal move from the current nonterminal position's move list."""
+        if save_undo:
+            self.history.append((self.current_turn, self._snapshot()))
+        captured = self.capture_node(move)
+        if move.kind == "PLACE":
+            self.board[move.end] = BOY
+            self.unused_boys -= 1
+        else:
+            if captured is not None:
+                self.board[captured] = EMPTY
+            self.board[move.end], self.board[move.start] = self.board[move.start], EMPTY
+        self.moves_without_capture = 0 if captured is not None else self.moves_without_capture + 1
         self.current_turn = -self.current_turn
         self.position_history.append(self.position_key())
 
     def make_move(self, start, end, save_undo=True):
         if self.check_winner() or not self.is_valid_move(start, end):
             return False
-        if save_undo:
-            self.history.append((self.current_turn, self._snapshot()))
-        captured = self.capture_node(Move("MOVE", start, end))
-        if captured is not None:
-            self.board[captured] = EMPTY
-        self.board[end], self.board[start] = self.board[start], EMPTY
-        self._finish_move(captured is not None)
+        self.apply_generated_move(Move("MOVE", start, end), save_undo=save_undo)
         return True
 
     def place_boy(self, node, save_undo=True):
         if (self.check_winner() or self.current_turn != BOY
                 or self.unused_boys <= 0 or self.board.get(node) != EMPTY):
             return False
-        if save_undo:
-            self.history.append((self.current_turn, self._snapshot()))
-        self.board[node] = BOY
-        self.unused_boys -= 1
-        self._finish_move()
+        self.apply_generated_move(Move("PLACE", None, node), save_undo=save_undo)
         return True
 
     def can_bull_move(self):
         return any(self.destinations(node) for node, piece in self.board.items()
                    if piece == BULL)
+
+    def has_bull_capture(self):
+        return any(self.board[mid] == BOY and self.board[end] == EMPTY
+                   for node, piece in self.board.items() if piece == BULL
+                   for mid, end in CAPTURE_PATHS[node])
 
     def check_winner(self):
         remaining = sum(piece == BOY for piece in self.board.values()) + self.unused_boys

@@ -291,6 +291,43 @@ class FakePage:
 
 
 class AppTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_games_restore_moves_and_spectators_wait_for_resume(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        import flet as ft
+        from app import GameApp
+
+        for mode in ("local", "smart", "spectate"):
+            page = FakePage()
+            page.web, page.platform = False, ft.PagePlatform.ANDROID
+            app = GameApp(page)
+            await app.mount()
+            app.preferences = AsyncMock()
+            app.mode_picker.value = mode
+            await page.on_app_lifecycle_state_change(SimpleNamespace(state=ft.AppLifecycleState.HIDE))
+            await app.start_game()
+            self.assertFalse(app.thinking)
+            await app.play_move(Move("MOVE", 7, 3))
+            self.assertFalse(page.tasks)
+            saved = app.preferences.set.await_args.args[1]
+            restored = GameApp(page)
+            restored.preferences = AsyncMock()
+            restored.preferences.get.return_value = saved
+            await restored.restore_local_game()
+            self.assertEqual(restored.mode, mode)
+            self.assertEqual(restored.game.__dict__, app.game.__dict__)
+            self.assertEqual(restored.bot_side, app.bot_side)
+            self.assertEqual(restored.watch_levels, app.watch_levels)
+            if mode == "spectate":
+                self.assertTrue(restored.watch_paused)
+                self.assertFalse(restored.thinking)
+                await page.on_app_lifecycle_state_change(SimpleNamespace(state=ft.AppLifecycleState.RESUME))
+                self.assertTrue(app.thinking)
+                await page.on_app_lifecycle_state_change(SimpleNamespace(state=ft.AppLifecycleState.PAUSE))
+                self.assertFalse(app.thinking)
+            await app.close()
+            await restored.close()
+
     async def test_bot_hint_never_plays_a_move_and_stale_search_is_discarded(self):
         from unittest.mock import patch
         from app import GameApp
@@ -409,25 +446,44 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         await app.mount()
         self.addAsyncCleanup(app.close)
         board = app.view.board
-        source = board.pieces[7].content
+        detector = board.pieces[7].content
+        source = detector.content
         self.assertEqual(source.max_simultaneous_drags, 1)
 
         async def start_drag():
+            await board.surface.on_will_accept(SimpleNamespace(src=source))
             await source.on_drag_start(SimpleNamespace(control=source))
+            self.assertEqual(source.content.opacity, 0)
 
-        async def drop(node):
-            target = board.nodes[node].content
-            await target.on_accept(SimpleNamespace(control=target, src=source))
+        async def drop(node, offset=0):
+            target = board.nodes[node]
+            radius = source.content_feedback.width / 2
+            position = SimpleNamespace(x=target.left + target.width / 2 + offset - radius,
+                                       y=target.top + target.height / 2 - radius)
+            await board.surface.on_accept(SimpleNamespace(src=source, local_position=position))
+            self.assertEqual(source.content.opacity, 1)
 
         await app.on_node(27)
         self.assertEqual(board._node_marks[31].value, "•")
-        await start_drag()
+        await detector.on_pan_down(SimpleNamespace(control=detector))
         self.assertEqual(app.selected, 7)
         self.assertEqual(board._node_marks[31].value, "·")
         self.assertEqual(board._node_marks[3].value, "•")
         self.assertEqual(board._node_marks[17].value, "×")
+        # A tap selects on press, stays selected on release, and toggles on a second tap.
+        await board.pieces[7].on_click(None)
+        self.assertEqual(app.selected, 7)
+        await detector.on_pan_down(SimpleNamespace(control=detector))
+        await board.pieces[7].on_click(None)
+        self.assertIsNone(app.selected)
+        await detector.on_pan_down(SimpleNamespace(control=detector))
+        await start_drag()
         await drop(1)
         self.assertFalse(app.game.history)
+
+        await start_drag()
+        await board.surface.on_leave(SimpleNamespace(src=source))
+        self.assertEqual(source.content.opacity, 1)
 
         await start_drag()
         app.mode_picker.value = "local"
@@ -435,14 +491,15 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         await drop(17)
         self.assertFalse(app.game.history)
 
-        source = board.pieces[7].content
+        source = board.pieces[7].content.content
         await start_drag()
-        await drop(17)
+        await drop(17, offset=board._step_x * 0.48)
         self.assertEqual(app.game.board[17], BULL)
+        self.assertEqual(board.pieces[17].animate_position.duration, 0)
         self.assertEqual(app.game.board[12], EMPTY)
         self.assertIsNone(app.selected)
         self.assertEqual(board._node_marks[3].value, "·")
-        self.assertEqual(board.pieces[11].content.max_simultaneous_drags, 0)
+        self.assertEqual(board.pieces[11].content.content.max_simultaneous_drags, 0)
         await app.on_drag_move(11, 10)
         self.assertEqual(len(app.game.history), 1)
         await app.on_node(7)

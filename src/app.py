@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+from threading import Event
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 import flet as ft
@@ -21,13 +22,14 @@ from i18n import LANGUAGES, translate
 from ui import GameView
 from layout import PAGE_PADDING
 from bot import BOT_LEVELS, EasyBot, SmartBot
-from logic import (BugaGame, Move, BULL, BOY, EMPTY, BULLS_WIN, BOYS_WIN, MOVES_WITHOUT_CAPTURE_LIMIT,
+from logic import (BugaGame, Move, infer_move, BULL, BOY, EMPTY, BULLS_WIN, BOYS_WIN, MOVES_WITHOUT_CAPTURE_LIMIT,
                    DRAW_REPETITION, DRAW_NO_CAPTURE)
 from online import RoomService, RoomError
 
 ROOMS = RoomService()
 LOGGER = logging.getLogger(__name__)
 PREFERENCES_KEY = "buga.ui.preferences"
+GAME_KEY = "buga.local.game.v1"
 PREFERENCE_FIELDS = ("language", "reduce_motion", "sound_enabled", "analysis_enabled")
 RESULT_KEYS = {BULLS_WIN: "win_bulls", BOYS_WIN: "win_boys",
                DRAW_REPETITION: "draw_repeat", DRAW_NO_CAPTURE: "draw_quiet"}
@@ -47,7 +49,11 @@ class GameApp:
         self._settings = {}
         self._settings_ready = False
         self._settings_lock = asyncio.Lock()
+        self._game_lock = asyncio.Lock()
+        self._game_changed = False
+        self._background = False
         self.web_url = None
+        self._route_revision = 0
         self.invitation = None
         self.match_search = None
         self.game = BugaGame()
@@ -59,12 +65,15 @@ class GameApp:
         self.selected = None
         self.room = None
         self.generation = 0
+        self._bot_cancelled = Event()
         self.thinking = False
         self.hint_move = None
         self._hint_request = None
         self.search_stats = None
         self.notice = ""
         self.poll_task = None
+        self._room_view_visible = asyncio.Event()
+        self._room_view_visible.set()
         self.mode_picker = ft.Dropdown(value="smart", text_size=13, content_padding=10)
         self.side_picker = ft.Dropdown(value=str(BULL), text_size=13, content_padding=10)
         self.code_field = ft.TextField(max_length=8, text_size=13,
@@ -94,32 +103,89 @@ class GameApp:
         page.on_disconnect = self.disconnect
         page.on_route_change = self.route_changed
         self.view.render(flush=False)
-        if page.web:
-            # Measure the available space independently of the initial page
-            # metrics and of the explicitly sized game root.
+        native_mobile = not page.web and getattr(page, "platform", None) in (
+            ft.PagePlatform.ANDROID, ft.PagePlatform.IOS)
+        if page.web or native_mobile:
+            page.on_app_lifecycle_state_change = self.lifecycle_changed
+            # Measure inside the system insets, independently of the game root.
             viewport = cv.Canvas(
                 content=ft.Container(self.root, alignment=ft.Alignment.TOP_CENTER),
                 expand=True,
                 on_resize=self.resize_viewport,
             )
-            page.add(viewport)
-            self.web_url = getattr(page, "url", None)
-            ROOMS.guest_presence(self.identity, True)
+            page.add(ft.SafeArea(content=viewport, expand=True) if native_mobile else viewport)
         else:
             page.add(self.root)
+        if page.web:
+            self.web_url = getattr(page, "url", None)
+            ROOMS.guest_presence(self.identity, True)
 
     async def restore_client_state(self):
         self.preferences = ft.SharedPreferences()
-        await self.restore_settings()
-        self.view.sounds.preload()
         if self.web_url and not self.room:
-            await self.open_web_route(getattr(self.page, "route", "/"), restore=True)
+            await asyncio.gather(self.restore_settings(),
+                                 self.open_web_route(getattr(self.page, "route", "/"), restore=True))
+        elif not self.page.web:
+            await asyncio.gather(self.restore_settings(), self.restore_local_game())
+        else:
+            await self.restore_settings()
+        self.view.sounds.preload()
+
+    async def restore_local_game(self):
+        try:
+            raw = await asyncio.wait_for(self.preferences.get(GAME_KEY), 3)
+            if not raw or self._game_changed:
+                return
+            data = json.loads(raw)
+            mode = data["mode"]
+            if mode not in ("local", "spectate", *BOT_LEVELS):
+                raise ValueError("Invalid game mode")
+            bot_side = data["bot_side"] if mode in BOT_LEVELS else None
+            if mode in BOT_LEVELS and bot_side not in (BULL, BOY):
+                raise ValueError("Invalid bot side")
+            levels = {}
+            if mode == "spectate":
+                levels = {side: data["levels"][str(side)] for side in (BULL, BOY)}
+                if any(level not in BOT_LEVELS for level in levels.values()):
+                    raise ValueError("Invalid bot level")
+            game = BugaGame()
+            for move in data["moves"]:
+                if not game.apply(move):
+                    raise ValueError("Invalid saved move")
+        except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError):
+            LOGGER.info("Could not restore local game", exc_info=True)
+            return
+        self.game, self.mode, self.bot_side = game, mode, bot_side
+        self.mode_picker.value = mode
+        if bot_side:
+            self.side_picker.value = str(-bot_side)
+        self.watch_levels, self.watch_paused = levels, mode == "spectate"
+        for side, level in levels.items():
+            self.view.watch_pickers[side].value = level
+        self.schedule_bot(render=False)
+        self.render()
+
+    async def save_local_game(self):
+        if self.page.web:
+            return
+        self._game_changed = True
+        if not self.preferences:
+            return
+        async with self._game_lock:
+            # Replaying moves also restores undo, repetition and draw counters.
+            boards = [snapshot[0] for _, snapshot in self.game.history] + [self.game.board]
+            moves = [infer_move(before, after) for before, after in zip(boards, boards[1:])]
+            data = dict(mode=self.mode, bot_side=self.bot_side, levels=self.watch_levels, moves=moves)
+            try:
+                await asyncio.wait_for(self.preferences.set(GAME_KEY, json.dumps(data)), 3)
+            except (RuntimeError, TimeoutError):
+                LOGGER.warning("Could not save local game", exc_info=True)
 
     async def restore_settings(self):
         try:
             raw = await asyncio.wait_for(self.preferences.get(PREFERENCES_KEY), 2)
             stored = json.loads(raw) if isinstance(raw, str) else {}
-        except (RuntimeError, TimeoutError, ValueError):
+        except (RuntimeError, asyncio.TimeoutError, TimeoutError, ValueError):
             LOGGER.info("Could not read local UI preferences")
             stored = {}
         if isinstance(stored, dict):
@@ -129,7 +195,7 @@ class GameApp:
             try:
                 features = await asyncio.wait_for(ft.SemanticsService().get_accessibility_features(), 2)
                 self.reduce_motion_switch.value = features.disable_animations or features.reduce_motion
-            except (RuntimeError, TimeoutError, TypeError, ValueError):
+            except (RuntimeError, asyncio.TimeoutError, TimeoutError, TypeError, ValueError):
                 LOGGER.debug("Platform motion preference unavailable")
 
         # A click during restoration takes precedence over the saved value.
@@ -155,7 +221,7 @@ class GameApp:
         async with self._settings_lock:
             try:
                 await asyncio.wait_for(self.preferences.set(PREFERENCES_KEY, json.dumps(self._settings)), 2)
-            except (RuntimeError, TimeoutError):
+            except (RuntimeError, asyncio.TimeoutError, TimeoutError):
                 LOGGER.info("Could not save local UI preferences")
 
     @staticmethod
@@ -200,13 +266,15 @@ class GameApp:
     async def toggle_analysis(self, e=None):
         if not self.analysis_available:
             return
-        self.analysis_switch.value = not self.analysis_switch.value
+        self.analysis_switch.value = e.control.value if e else not self.analysis_switch.value
         await self.change_analysis(e)
 
     async def refresh_event(self, e):
         self.render()
 
     async def reconnect(self, e=None):
+        # A returning client may have missed the matching "show" event.
+        self._room_view_visible.set()
         try:
             if self.page.web:
                 ROOMS.guest_presence(self.identity, True)
@@ -220,11 +288,33 @@ class GameApp:
         except RoomError as error:
             self.room_error(error)
         await self.view.reconnect()
+        if self.playing_bot:
+            self.schedule_bot(render=False)
         self.render()
 
+    async def lifecycle_changed(self, event):
+        ft.context.disable_auto_update()
+        if event.state in (ft.AppLifecycleState.HIDE, ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.DETACH):
+            self._room_view_visible.clear()
+            self._background = True
+            if self.thinking:
+                self.cancel_bot()
+            self.clear_hint()
+            self.view.sounds.clear_pending()
+        elif event.state in (ft.AppLifecycleState.SHOW, ft.AppLifecycleState.RESUME):
+            self._room_view_visible.set()
+            if self._background:
+                self._background = False
+                if self.playing_bot or self.watching:
+                    self.schedule_bot(render=False)
+                    self.render()
+
     async def disconnect(self, e=None):
+        self._route_revision += 1
         if self.watching and not self.watch_paused:
             self.pause_watching()
+        elif self.playing_bot and self.thinking:
+            self.cancel_bot()
         self.view.sounds.clear_pending()
         self.clear_hint()
         self.stop_poll()
@@ -265,31 +355,38 @@ class GameApp:
         if self.page.web and not self.room and not self.match_search:
             await self.open_web_route(event.route)
 
+    async def _restore_seat(self, code, revision):
+        for key in await self.preferences.get_keys("buga.seat."):
+            if revision != self._route_revision:
+                return
+            parts = key.split(".", 3)
+            if len(parts) != 4 or code and code != parts[2]:
+                continue
+            ticket = await self.preferences.get(key)
+            if revision != self._route_revision or self.room or self.match_search:
+                return
+            if not isinstance(ticket, str) or not ticket.isascii():
+                continue
+            try:
+                view = ROOMS.resume(parts[2], ticket, self.identity)
+            except RoomError as error:
+                if error.key in ("error_membership", "error_room_missing"):
+                    await self.preferences.remove(key)
+                continue
+            self.enter_room(view, announce=False)
+            return
+
     async def open_web_route(self, route, restore=False):
+        self._route_revision += 1
+        revision = self._route_revision
         code = parse_qs(urlsplit(route or "/").query).get("room", [""])[0].upper()
         if restore and self.preferences:
             try:
-                keys = await asyncio.wait_for(self.preferences.get_keys("buga.seat."), 3)
-                for key in keys:
-                    parts = key.split(".", 3)
-                    if len(parts) != 4 or code and code != parts[2]:
-                        continue
-                    ticket = await asyncio.wait_for(self.preferences.get(key), 3)
-                    if self.room or self.match_search:
-                        return
-                    if not isinstance(ticket, str) or not ticket.isascii():
-                        continue
-                    try:
-                        view = ROOMS.resume(parts[2], ticket, self.identity)
-                    except RoomError as error:
-                        if error.key in ("error_membership", "error_room_missing"):
-                            await self.preferences.remove(key)
-                        continue
-                    self.enter_room(view, announce=False)
-                    return
-            except (RuntimeError, TimeoutError):
+                # One startup budget across all saved tickets, including stale entries.
+                await asyncio.wait_for(self._restore_seat(code, revision), 3)
+            except (RuntimeError, asyncio.TimeoutError, TimeoutError):
                 LOGGER.info("Browser storage unavailable")
-        if code and not self.room and not self.match_search:
+        if code and revision == self._route_revision and not self.room and not self.match_search:
             self.code_field.value = code
             try:
                 self.invitation = ROOMS.preview(code)
@@ -306,14 +403,17 @@ class GameApp:
             key = f"buga.seat.{view.code}.{view.ticket[:10]}"
             try:
                 if remove:
-                    await self.preferences.remove(key)
+                    await asyncio.wait_for(self.preferences.remove(key), 3)
                 else:
                     saved = await asyncio.wait_for(self.preferences.set(key, view.ticket), 3)
                     if saved is False:
                         raise RuntimeError("Seat ticket was not saved")
-            except (RuntimeError, TimeoutError):
-                self.notice = "storage_unavailable"
-                self.render()
+            except (RuntimeError, asyncio.TimeoutError, TimeoutError):
+                if remove:
+                    LOGGER.info("Could not remove the former room ticket")
+                elif self.room and self.room.code == view.code and self.room.ticket == view.ticket:
+                    self.notice = "storage_unavailable"
+                    self.render()
 
     async def resize(self, e):
         if not self.has_measured_viewport and self.valid_viewport(e.width, e.height):
@@ -340,12 +440,18 @@ class GameApp:
     def render(self):
         self.view.render()
 
-    def invalidate(self):
+    def cancel_bot(self):
         self.generation += 1
+        self._bot_cancelled.set()
+        self._bot_cancelled = Event()
+        self.thinking = False
+
+    def invalidate(self):
+        self._route_revision += 1
+        self.cancel_bot()
         self.view.sounds.clear_pending()
         self.view.board.reset()
         self.clear_hint()
-        self.thinking = False
         self.selected = None
         self.search_stats = None
         self.notice = ""
@@ -364,6 +470,7 @@ class GameApp:
         self.schedule_bot(render=False)
         self.render()
         self.view.sounds.play("sound_start")
+        await self.save_local_game()
 
     def announce_move(self):
         side, _ = self.game.history[-1]
@@ -376,6 +483,7 @@ class GameApp:
     def apply_local_move(self, move):
         if not self.game.apply(move):
             return False
+        self._route_revision += 1
         self.clear_hint()
         self.announce_move()
         if self.game.check_winner():
@@ -399,26 +507,29 @@ class GameApp:
         return self._hint_request is not None
 
     def clear_hint(self):
+        if self._hint_request is not None:
+            self._hint_request.set()
         self._hint_request = self.hint_move = None
 
     async def request_hint(self, e=None):
-        if not self.playing_bot or not self.can_play() or self.hint_pending:
+        if self._background or not self.playing_bot or not self.can_play() or self.hint_pending:
             return
         if self.hint_move:
             self.clear_hint()
             self.render()
             return
-        request = self._hint_request = object()
+        request = self._hint_request = Event()
         self.notice = ""
         self.render()
-        self.page.run_task(self.find_hint, request, self.game.clone())
+        self.page.run_task(self.find_hint, request, self.game.clone(for_search=True))
 
     async def find_hint(self, request, snapshot):
         try:
             async with self._bot_lock:
                 if self._hint_request is not request:
                     return
-                bot = SmartBot(snapshot, snapshot.current_turn, depth=6, time_limit=0.65)
+                bot = SmartBot(snapshot, snapshot.current_turn, depth=6, time_limit=0.65,
+                               cancelled=request.is_set)
                 move = await asyncio.to_thread(bot.get_move)
         except Exception:
             LOGGER.exception("Hint search failed")
@@ -431,8 +542,7 @@ class GameApp:
 
     def pause_watching(self):
         self.watch_paused = True
-        self.generation += 1
-        self.thinking = False
+        self.cancel_bot()
 
     async def toggle_watching(self, e=None):
         if not self.watching or self.game.check_winner():
@@ -466,7 +576,7 @@ class GameApp:
         else:
             self.selected = None
         if move:
-            self.play_move(move)
+            await self.play_move(move)
         else:
             self.view.update_selection()
 
@@ -474,13 +584,15 @@ class GameApp:
         if self.selected != node and self.can_play() and self.game.get_legal_moves_for_node(node):
             self.selected = node
             self.view.update_selection()
+            return True
+        return False
 
     async def on_drag_move(self, start, end):
         if (self.can_play() and not (self.game.current_turn == BOY and self.game.unused_boys)
                 and self.game.is_valid_move(start, end)):
-            self.play_move(Move("MOVE", start, end))
+            await self.play_move(Move("MOVE", start, end), dragged=True)
 
-    def play_move(self, move):
+    async def play_move(self, move, *, dragged=False):
         try:
             if self.room:
                 self.apply_room(ROOMS.play(self.room.code, self.identity, move, self.room.revision))
@@ -490,11 +602,14 @@ class GameApp:
             self.notice = ""
         except RoomError as error:
             self.notice = error.key
+            dragged = False
         self.schedule_bot(render=False)
-        self.render()
+        self.view.render(dropped_move=move if dragged else None)
+        if not self.room:
+            await self.save_local_game()
 
     def schedule_bot(self, *, render=True):
-        if self.room or self.thinking or self.game.check_winner():
+        if self._background or self.room or self.thinking or self.game.check_winner():
             return
         turn = self.game.current_turn
         if self.watching:
@@ -506,7 +621,7 @@ class GameApp:
         self.thinking = True
         if render:
             self.render()
-        self.page.run_task(self.bot_move, self.generation, self.game.clone(), level)
+        self.page.run_task(self.bot_move, self.generation, self.game.clone(for_search=True), level)
 
     async def bot_move(self, generation, snapshot, level):
         played = False
@@ -518,12 +633,17 @@ class GameApp:
                     return
                 bot = (EasyBot(snapshot, snapshot.current_turn) if level == "easy" else
                        SmartBot(snapshot, snapshot.current_turn, depth=8 if level == "expert" else 6,
-                                time_limit=3.0 if level == "expert" else 1.0))
+                                time_limit=3.0 if level == "expert" else 1.0,
+                                cancelled=self._bot_cancelled.is_set))
                 move = await asyncio.to_thread(bot.get_move)
             if generation != self.generation:
                 return
             if move:
                 played = self.apply_local_move(move)
+                if played:
+                    await self.save_local_game()
+                if generation != self.generation:
+                    return
             self.search_stats = (bot.completed_depth, bot.nodes) if isinstance(bot, SmartBot) else None
         except Exception:
             LOGGER.exception("AI search failed")
@@ -550,12 +670,13 @@ class GameApp:
             self.game.undo_player_move(-self.bot_side)
         self.schedule_bot(render=False)
         self.render()
+        await self.save_local_game()
 
     async def create_room(self, e=None):
         if not self.page.web or self.room or self.match_search:
             return
         try:
-            view = ROOMS.create(self.identity, int(self.side_picker.value),
+            view = ROOMS.create(self.identity, int(self.view.room_side_picker.value),
                                 time_control=self.view.time_control.value)
             self.enter_room(view)
             await self.remember(view)
@@ -578,6 +699,7 @@ class GameApp:
     async def toggle_match_search(self, e=None):
         if not self.page.web or self.room:
             return
+        self._route_revision += 1
         if self.match_search:
             await self.cancel_match_search()
             return
@@ -598,8 +720,13 @@ class GameApp:
     async def cancel_match_search(self):
         if self.match_search is None:
             return
+        try:
+            status = ROOMS.cancel_search(self.identity)
+        except RoomError as error:
+            self.notice = error.key
+            self.render()
+            return
         self.match_search = None
-        status = ROOMS.cancel_search(self.identity)
         if status.match:
             await self.accept_match(status.match)
         else:
@@ -653,7 +780,13 @@ class GameApp:
             while self.room or self.match_search:
                 await asyncio.sleep(0.6)
                 if self.match_search:
-                    status = ROOMS.search_status(self.identity)
+                    try:
+                        status = ROOMS.search_status(self.identity)
+                    except RoomError as error:
+                        if self.notice != error.key:
+                            self.notice = error.key
+                            self.render()
+                        continue
                     if status.match:
                         await self.accept_match(status.match)
                     elif status != self.match_search:
@@ -662,6 +795,9 @@ class GameApp:
                     continue
                 if not self.room:
                     break
+                # The server clock keeps running. On wake read the latest revision
+                # once instead of sending clock and board patches to a frozen tab.
+                await self._room_view_visible.wait()
                 try:
                     view = ROOMS.read_if_changed(self.room.code, self.identity, self.room.revision)
                 except RoomError as error:
@@ -737,7 +873,7 @@ class GameApp:
         await self.remember(old, remove=True)
 
     async def close(self, e=None):
-        self.generation += 1
+        self.cancel_bot()
         await self.disconnect()
 
     async def show_guest_name(self, e=None):

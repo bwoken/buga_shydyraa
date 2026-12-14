@@ -23,7 +23,7 @@ def create_server(main=None, *, startup_message=None):
     # Use the same web renderer across browsers by default. Flet still
     # honours FLET_WEB_RENDERER for browser-specific diagnosis.
     app = ft.run(main, export_asgi_app=True, assets_dir=str(ASSETS_DIR),
-                 web_renderer=ft.WebRenderer.CANVAS_KIT)
+                 web_renderer=ft.WebRenderer.CANVAS_KIT, no_cdn=True)
 
     @app.middleware("http")
     async def revalidate_web_client(request, call_next):

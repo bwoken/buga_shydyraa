@@ -33,6 +33,8 @@
   "analysis_hide": "Hide evaluation bar",
   "analysis_even": "AI evaluation: even position",
   "analysis_advantage": "AI evaluation: {side} ahead",
+  "analysis_win_in_one": "{side} can win in one move",
+  "hint_short": "Hint",
   "hint_request": "Hint",
   "hint_busy": "Finding a move…",
   "hint_hide": "Hide hint",

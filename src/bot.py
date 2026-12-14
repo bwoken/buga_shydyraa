@@ -4,7 +4,7 @@ import random
 import time
 
 from logic import BULL, BOY, EMPTY, BULLS_WIN, BOYS_WIN, INITIAL_BOYS
-from topology import BOARD_NEIGHBORS, CAPTURE_PATHS
+from topology import BOARD_NEIGHBORS, CAPTURE_PATHS, CAPTURES_OVER
 
 WIN_SCORE = 100_000
 BOT_LEVELS = ("easy", "smart", "expert")
@@ -50,17 +50,20 @@ class EasyBot:
 
 
 class SmartBot(EasyBot):
-    def __init__(self, game, bot_side, depth=6, time_limit=1.5):
+    def __init__(self, game, bot_side, depth=6, time_limit=1.5, *, cancelled=None):
         super().__init__(game, bot_side)
         self.depth, self.time_limit = depth, time_limit
+        self.cancelled = cancelled
         self.completed_depth = 0
         self.nodes = 0
 
     def get_move(self):
+        if self.cancelled and self.cancelled():
+            return None
         if self.game.current_turn != self.bot_side or self.game.check_winner():
             return None
-        self.search_game = self.game.clone()
         self.deadline = time.monotonic() + max(0, self.time_limit)
+        self.search_game = self.game.clone(for_search=True)
         self.completed_depth, self.nodes = 0, 0
         moves = self._order_moves(self.search_game.get_all_legal_moves())
         if not moves:
@@ -75,10 +78,12 @@ class SmartBot(EasyBot):
             self.completed_depth = depth
             if abs(score) >= WIN_SCORE - 100:
                 break
+        if self.cancelled and self.cancelled():
+            return None
         return best
 
     def _check_time(self):
-        if time.monotonic() >= self.deadline:
+        if (self.cancelled and self.cancelled()) or time.monotonic() >= self.deadline:
             raise SearchTimeout
 
     def _root(self, depth, preferred):
@@ -86,12 +91,11 @@ class SmartBot(EasyBot):
         best = preferred
         for move in self._order_moves(self.search_game.get_all_legal_moves(), preferred):
             self._check_time()
-            snapshot = self.search_game._snapshot()
+            self.search_game.apply_generated_move(move)
             try:
-                self.search_game.apply(move, save_undo=False)
                 score = self._search(depth - 1, alpha, beta, 1)
             finally:
-                self.search_game._restore_snapshot(snapshot)
+                self.search_game.undo_last()
             if score > alpha:
                 alpha, best = score, move
         return alpha, best
@@ -108,24 +112,24 @@ class SmartBot(EasyBot):
         winner = self.search_game.check_winner()
         if winner:
             return self._terminal_score(winner, ply)
-        moves = self.search_game.get_all_legal_moves()
+        # Only bulls capture. At a quiet boy leaf (or after the extension limit)
+        # evaluation needs no move list, including the many possible placements.
         if depth <= 0:
-            captures = any(self.search_game.capture_node(m) is not None for m in moves)
-            if not captures or extensions <= 0:
+            if extensions <= 0 or self.search_game.current_turn == BOY or not self.search_game.has_bull_capture():
                 return self._evaluate()
             depth = 1
             extensions -= 1
+        moves = self.search_game.get_all_legal_moves()
         if not moves:
             return self._evaluate()
         maximizing = self.search_game.current_turn == self.bot_side
         best = -float("inf") if maximizing else float("inf")
         for move in self._order_moves(moves):
-            snapshot = self.search_game._snapshot()
+            self.search_game.apply_generated_move(move)
             try:
-                self.search_game.apply(move, save_undo=False)
                 score = self._search(depth - 1, alpha, beta, ply + 1, extensions)
             finally:
-                self.search_game._restore_snapshot(snapshot)
+                self.search_game.undo_last()
             if maximizing:
                 best = max(best, score)
                 alpha = max(alpha, best)
@@ -149,9 +153,9 @@ class SmartBot(EasyBot):
             if self.search_game.current_turn == BOY:
                 board = self.search_game.board
                 score += 25 * sum(board[n] == BULL for n in BOARD_NEIGHBORS[end])
-                score -= 100 * sum(board[bull] == BULL and mid == end
-                                   and board[landing] == EMPTY and landing != start
-                                   for bull, paths in CAPTURE_PATHS.items()
-                                   for mid, landing in paths)
+                # Moving a boy can open the landing square it just vacated.
+                score -= 100 * sum(board[bull] == BULL
+                                   and (landing == start or board[landing] == EMPTY)
+                                   for bull, landing in CAPTURES_OVER[end])
             return score
         return sorted(moves, key=priority, reverse=True)

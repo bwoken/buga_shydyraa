@@ -35,7 +35,8 @@ class LayoutTests(unittest.TestCase):
             layout = fit_layout(width, height)
             self.assertTrue(layout.compact)
             self.assertLessEqual(layout.content_width + PAGE_PADDING * 2, width)
-            total = layout.board_width * BOARD_ASPECT + 2 * BOARD_PADDING + MOBILE_CHROME
+            total = layout.board_height + 2 * BOARD_PADDING + MOBILE_CHROME
+            self.assertLessEqual(layout.board_width * BOARD_ASPECT, layout.board_height * 1.12 + 0.01)
             self.assertLessEqual(total, layout.main_height + 0.01)
             self.assertLessEqual(layout.board_width + BOARD_PADDING * 2, layout.content_width)
 
@@ -44,22 +45,32 @@ class LayoutTests(unittest.TestCase):
             layout = fit_layout(width, height)
             self.assertTrue(layout.landscape)
             self.assertLessEqual(layout.content_width + 2 * PAGE_PADDING, width)
-            self.assertLessEqual(layout.board_width * BOARD_ASPECT + 2 * BOARD_PADDING,
+            self.assertLessEqual(layout.board_width / BOARD_ASPECT + 2 * BOARD_PADDING,
                                  layout.main_height + 0.01)
+
+    def test_square_fold_keeps_the_compact_upright_board(self):
+        for width, height in ((900, 830), (830, 900), (550, 500), (500, 550)):
+            layout = fit_layout(width, height)
+            self.assertTrue(layout.compact)
+            self.assertFalse(layout.landscape)
 
     def test_viewport_matrix_keeps_board_inside_both_axes(self):
         for width in (320, 360, 390, 430, 540, 568, 720, 768, 853, 859, 860, 932, 1280, 1920):
             for height in (320, 390, 500, 559, 560, 640, 844, 1024, 1280):
-                for analysis_slot, hint_row in ((False, False), (True, False), (True, True)):
-                    with self.subTest(size=(width, height), analysis_slot=analysis_slot, hint_row=hint_row):
-                        layout = fit_layout(width, height, analysis_slot=analysis_slot, hint_row=hint_row)
+                for analysis_slot in (False, True):
+                    with self.subTest(size=(width, height), analysis_slot=analysis_slot):
+                        layout = fit_layout(width, height, analysis_slot=analysis_slot)
                         self.assertGreater(layout.board_width, 0)
                         self.assertLessEqual(layout.content_width + 2 * PAGE_PADDING, width + 0.01)
-                        rail = ANALYSIS_LABEL_WIDTH + ANALYSIS_RAIL_GAP if analysis_slot else 0
+                        rail = ANALYSIS_LABEL_WIDTH + ANALYSIS_RAIL_GAP if analysis_slot and not layout.compact else 0
                         self.assertLessEqual(layout.board_width + 2 * BOARD_PADDING + rail, layout.content_width)
-                        required = layout.board_width * BOARD_ASPECT + 2 * BOARD_PADDING
+                        board_height = (layout.board_width / BOARD_ASPECT if layout.landscape
+                                        else layout.board_height or layout.board_width * BOARD_ASPECT)
+                        required = board_height + 2 * BOARD_PADDING
                         if layout.compact and not layout.landscape:
-                            required += MOBILE_CHROME + (MOBILE_ANALYSIS + 4 if hint_row else 0)
+                            required += MOBILE_CHROME
+                        if layout.compact and analysis_slot:
+                            required += MOBILE_ANALYSIS + 2
                         self.assertLessEqual(required, layout.main_height + 0.01)
 
 
@@ -93,6 +104,41 @@ class TranslationTests(unittest.TestCase):
 
 
 class BoardTests(unittest.TestCase):
+    def test_terminal_highlights_blockers_and_returns_to_normal_after_undo(self):
+        from board import BLOCKING_BOY, TRAPPED_BULL, FINAL_MOVE_COLOR, INK
+        game, board = BugaGame(), BoardView()
+        game.board = dict.fromkeys(game.board, 0)
+        game.board[1] = game.board[33] = BULL
+        blockers = {2, 3, 4, 7, 27, 30, 34, 35}
+        for node in (blockers - {35}) | {18}:
+            game.board[node] = BOY
+        game.current_turn = BOY
+        self.assertTrue(game.place_boy(35))
+        board.update(game)
+        for node in blockers:
+            self.assertEqual(board.pieces[node].content.bgcolor, BLOCKING_BOY)
+        self.assertEqual(board.pieces[18].content.bgcolor, ACCENT)
+        for node in (1, 33):
+            self.assertEqual(board.pieces[node].content.bgcolor, TRAPPED_BULL)
+        self.assertEqual(board.move_trace.shapes[0].paint.color, FINAL_MOVE_COLOR)
+        game.undo_last()
+        board.update(game)
+        self.assertEqual(board.pieces[7].content.bgcolor, ACCENT)
+        self.assertEqual(board.pieces[1].content.bgcolor, INK)
+
+    def test_online_result_updates_unchanged_board_and_last_move(self):
+        from board import FINAL_MOVE_COLOR, LAST_MOVE_COLOR, INK, WINNING_BULL
+        game, board = BugaGame(), BoardView()
+        game.make_move(7, 3)
+        board.update(game)
+        self.assertEqual(board.move_trace.shapes[0].paint.color, LAST_MOVE_COLOR)
+        board.update(game, finished=True, winner=BULL)
+        self.assertEqual(board.pieces[3].content.bgcolor, WINNING_BULL)
+        self.assertEqual(board.move_trace.shapes[0].paint.color, FINAL_MOVE_COLOR)
+        board.update(game, finished=True)
+        self.assertEqual(board.pieces[3].content.bgcolor, INK)
+        self.assertEqual(board.move_trace.shapes[0].paint.color, FINAL_MOVE_COLOR)
+
     def test_placement_hint_marks_destination_separately_from_last_move(self):
         game = BugaGame()
         self.assertTrue(game.make_move(7, 3))
@@ -115,7 +161,9 @@ class BoardTests(unittest.TestCase):
         board.update(game.clone())
         self.assertEqual(game.last_move(), Move("PLACE", None, 1))
         mark, = board.move_trace.shapes
-        self.assertEqual((mark.x, mark.y), NODE_COORDS[1])
+        target = board.nodes[1]
+        self.assertEqual((mark.x, mark.y), (target.left + target.width / 2, target.top + target.height / 2))
+        self.assertGreaterEqual(mark.y, mark.radius + mark.paint.stroke_width / 2)
 
         game.undo_last()
         board.update(game, animations=False)
@@ -225,23 +273,34 @@ class LocalizedAppTests(unittest.IsolatedAsyncioTestCase):
                          [app.view.mobile_header, app.view.mobile_status,
                           app.view.mobile_board_holder, app.view.mobile_actions])
         self.assertNotIn(app.view.settings_card, app.view.body.controls)
-        self.assertIs(app.view.mobile_board_holder.content, app.view.board_group)
-        self.assertIn(app.view.board_card, app.view.board_group.controls)
+        self.assertIs(app.view.mobile_board_holder.content, app.view.mobile_board)
+        self.assertEqual(app.view.mobile_board.controls, [app.view.mobile_scale_slot, app.view.mobile_board_stack])
+        self.assertIs(app.view.mobile_board_stack.controls[0], app.view.board_card)
+        self.assertIs(app.view.hint_corner.content, app.view.mobile_hint_button)
+        self.assertEqual(app.view.mobile_hint_button.content, "Совет")
+        for language in ("ru", "en", "tyv"):
+            app.language = language
+            app.render()
+            self.assertEqual(app.view.mobile_counts.value.splitlines(), [
+                app.t("reserve_short", count=16), app.t("captured_short", count=0)])
+        app.language = "ru"
+        app.render()
         self.assertLessEqual(app.root.height + PAGE_PADDING * 2, 844)
 
-        scale = app.view.analysis_scale
+        scale = app.view.mobile_scale
         self.assertFalse(app.analysis_switch.value)
         self.assertFalse(scale.control.visible)
         self.assertIn(app.view.mobile_analysis_toggle, app.view.mobile_header.controls)
         self.assertTrue(app.view.mobile_analysis_toggle.visible)
-        self.assertEqual(app.view.mobile_analysis_toggle.content, "Оценка")
+        self.assertEqual(app.view.mobile_analysis_toggle.label, "Оценка")
         height = app.view.board.control.height
-        await app.view.mobile_analysis_toggle.on_click(None)
+        app.view.mobile_analysis_toggle.value = True
+        await app.view.mobile_analysis_toggle.on_change(SimpleNamespace(control=app.view.mobile_analysis_toggle))
         self.assertTrue(app.analysis_switch.value)
         self.assertTrue(scale.control.visible)
-        self.assertEqual(scale.track.width, 14)
-        self.assertEqual(scale.control.height, height)
-        self.assertAlmostEqual(scale.marker.top + scale.marker.height / 2, height - scale.fill.height)
+        self.assertEqual(scale.control.width, app.view.board.control.width)
+        self.assertEqual(scale.control.height, MOBILE_ANALYSIS)
+        self.assertAlmostEqual(scale.marker.left + scale.marker.width / 2, scale.fill.width)
         self.assertRegex(scale.value.value, r"^[+-]?\d+\.\d$")
         app.mode_picker.value = "easy"
         await app.start_game()
@@ -254,8 +313,41 @@ class LocalizedAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.view.board.control.height, height)
         await app.resize(SimpleNamespace(width=1280, height=844))
         self.assertIn(app.view.analysis_toggle, app.view.header_actions.controls)
-        await app.view.analysis_toggle.on_click(None)
-        self.assertTrue(scale.control.visible)
+        app.view.analysis_toggle.value = True
+        await app.view.analysis_toggle.on_change(SimpleNamespace(control=app.view.analysis_toggle))
+        self.assertTrue(app.view.analysis_scale.control.visible)
+        await app.close()
+
+    async def test_evaluation_bar_marks_only_actual_wins_in_one_for_the_mover(self):
+        from app import GameApp
+        app = GameApp(FakePage())
+        await app.mount()
+        app.analysis_switch.value = True
+        game = app.game
+        game.unused_boys = 1  # A single capture takes the boys below nine.
+        bar = app.view.analysis_scale
+        for side in (BULL, BOY):
+            if side == BOY:
+                # The reported +0.6 position: placing a boy on 21 traps both bulls.
+                game.board = dict.fromkeys(game.board, 0)
+                game.board[8] = game.board[25] = BULL
+                for node in (6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 26, 27):
+                    game.board[node] = BOY
+                game.unused_boys = 3
+                game.current_turn = BOY
+            before = game.clone().__dict__
+            app.render()
+            self.assertEqual(bar.value.value, "#1")
+            self.assertAlmostEqual(bar.fill.height / bar.control.height, 0.96 if side == BULL else 0.04)
+            self.assertEqual(game.__dict__, before)
+            self.assertIn(app.side_name(side), bar.control.tooltip)
+        game.current_turn = BULL
+        app.render()
+        self.assertNotEqual(bar.value.value, "#1")
+        game.current_turn = BOY
+        self.assertTrue(game.place_boy(21))
+        app.render()
+        self.assertEqual(bar.value.value, "−∞")
         await app.close()
 
     async def test_secondary_panels_use_a_sheet_on_phone_and_do_not_reset_game(self):
@@ -272,12 +364,20 @@ class LocalizedAppTests(unittest.IsolatedAsyncioTestCase):
         for opener in (app.view.open_settings, app.view.open_information, app.view.open_online):
             await opener()
             self.assertIsInstance(page.dialogs[-1], ft.BottomSheet)
+            self.assertIsInstance(page.dialogs[-1].content, ft.SafeArea)
+            self.assertTrue(page.dialogs[-1].content.avoid_intrusions_bottom)
+            sheet_column = page.dialogs[-1].content.content.content
+            self.assertEqual(sheet_column.horizontal_alignment, ft.CrossAxisAlignment.STRETCH)
             self.assertEqual(app.game.__dict__, before)
             app.view.dismiss_panel()
             await page.finish_dismissal()
         app.mode_picker.value = "local"
         await app.view.open_new_game()
         panel = page.dialogs[-1]
+        self.assertEqual(app.view.settings_card.content.horizontal_alignment, ft.CrossAxisAlignment.STRETCH)
+        self.assertIn(app.mode_picker, app.view.settings_card.content.controls)
+        self.assertIn(app.side_picker, app.view.settings_card.content.controls)
+        self.assertEqual(app.view.watch_options.horizontal_alignment, ft.CrossAxisAlignment.STRETCH)
         await app.start_game()
         self.assertFalse(panel.open)
         self.assertEqual(len(app.game.history), 0)
@@ -321,7 +421,8 @@ class LocalizedAppTests(unittest.IsolatedAsyncioTestCase):
             app.render()
             self.assertEqual((app.view.board.control.width, app.view.board.control.height,
                               app.view.board_card.padding, app.view.body.controls[0]), original)
-            self.assertIs(app.view.board_card.content, app.view.board.control)
+            self.assertIs(app.view.board_card.content, app.view.board.surface)
+            self.assertIs(app.view.board.surface.content, app.view.board.control)
         await app.close()
 
     async def test_mobile_thinking_animation_keeps_its_space_and_can_be_disabled(self):
@@ -433,6 +534,32 @@ class LocalizedAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.view.layout, before)
         await app.close()
 
+    async def test_rotation_keeps_piece_targets_and_selection_aligned(self):
+        from types import SimpleNamespace
+        from app import GameApp
+        app = GameApp(FakePage())
+        await app.mount()
+        try:
+            await app.on_node(7)
+            board = app.view.board
+            for width, height in ((390, 844), (844, 390), (900, 830), (390, 844)):
+                await app.resize(SimpleNamespace(width=width, height=height))
+                self.assertEqual(board.control.width > board.control.height, width == 844)
+                self.assertEqual(app.selected, 7)
+                self.assertEqual((board.pieces[7].left, board.pieces[7].top),
+                                 (board.nodes[7].left, board.nodes[7].top))
+                if width == 844:
+                    self.assertGreater(board.control.width, 420)
+                    self.assertAlmostEqual(board.nodes[7].top, board.nodes[3].top)
+                    self.assertGreater(board.nodes[3].left, board.nodes[7].left)
+                else:
+                    self.assertAlmostEqual(board.nodes[7].left, board.nodes[3].left)
+                    self.assertLess(board.nodes[3].top, board.nodes[7].top)
+            await board.nodes[3].on_click(None)
+            self.assertEqual(app.game.board[3], BULL)
+        finally:
+            await app.close()
+
     async def test_web_layout_uses_measured_space_when_page_reports_a_tiny_viewport(self):
         from types import SimpleNamespace
         from app import GameApp
@@ -450,6 +577,24 @@ class LocalizedAppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.view.board.control.width, expected.board_width)
                 await app.resize(SimpleNamespace(width=128, height=220))
                 self.assertEqual(app.view.layout, expected)
+        finally:
+            await app.close()
+
+    async def test_android_sizes_board_inside_system_bars(self):
+        import flet as ft
+        from types import SimpleNamespace
+        from app import GameApp
+        page = FakePage()
+        page.web, page.platform = False, ft.PagePlatform.ANDROID
+        app = GameApp(page)
+        await app.mount()
+        try:
+            area = page.controls[0]
+            self.assertIsInstance(area, ft.SafeArea)
+            for width, height in ((380, 724), (740, 330)):
+                await area.content.on_resize(SimpleNamespace(width=width, height=height))
+                self.assertLessEqual(app.root.height, height)
+                self.assertLessEqual(app.root.width, width)
         finally:
             await app.close()
 
@@ -564,8 +709,10 @@ class WireUpdateTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.close()
 
-    async def test_poll_updates_mobile_board_and_turn_together_without_dialogs(self):
+    async def test_mobile_room_catches_up_in_one_patch_after_screen_wakes(self):
         import asyncio
+        import flet as ft
+        from types import SimpleNamespace
         from app import GameApp
         from online import RoomService
         from auth import Identity
@@ -584,10 +731,15 @@ class WireUpdateTests(unittest.IsolatedAsyncioTestCase):
         room = rooms.create(host)
         app.enter_room(rooms.join(room.code, app.identity))
         try:
+            await page.on_app_lifecycle_state_change(SimpleNamespace(state=ft.AppLifecycleState.HIDE))
             position = app.view.board.pieces[7].top
             connection.messages.clear()
             connection.payloads.clear()
             rooms.play(room.code, host, Move("MOVE", 7, 3), app.room.revision)
+            await asyncio.sleep(0.75)  # One room poll while the phone screen is off.
+            self.assertEqual(app.game.board[7], BULL)
+            self.assertFalse(connection.messages)
+            await page.on_app_lifecycle_state_change(SimpleNamespace(state=ft.AppLifecycleState.RESUME))
 
             async def wait_for_update():
                 while app.game.board[3] != BULL:

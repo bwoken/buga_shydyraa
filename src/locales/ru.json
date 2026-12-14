@@ -33,6 +33,8 @@
   "analysis_hide": "Скрыть шкалу оценки",
   "analysis_even": "Оценка ИИ: равная позиция",
   "analysis_advantage": "Оценка ИИ: перевес — {side}",
+  "analysis_win_in_one": "{side} могут выиграть за один ход",
+  "hint_short": "Совет",
   "hint_request": "Подсказка",
   "hint_busy": "Поиск хода…",
   "hint_hide": "Скрыть подсказку",
